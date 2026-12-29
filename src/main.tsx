@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { LyricsResult, PlaybackResult, Track, User } from './types';
-import { sourceLabel, trackKey } from './types';
+import { sourceLabel, trackKey, upstreamLabel } from './types';
 import './style.css';
 
 type Playlist = { id: string; title: string; tracks?: Track[] };
@@ -51,6 +51,7 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [current, setCurrent] = useState<Track | null>(null);
   const [playSource, setPlaySource] = useState<PlaySource | null>(null);
+  const [upstream, setUpstream] = useState('');
   const [lyrics, setLyrics] = useState<LyricsResult | null>(null);
   const [lyricsOpen, setLyricsOpen] = useState(false);
   const [playing, setPlaying] = useState(false);
@@ -88,6 +89,7 @@ function App() {
     if (audio) { audio.pause(); audio.removeAttribute('src'); audio.load(); }
     streamActive.current = false;
     setPlaying(false);
+    setUpstream('');
     setProgress({ time: 0, duration: 0 });
   };
 
@@ -103,6 +105,17 @@ function App() {
       if (token !== playToken.current) return; // 已切换到别的歌，丢弃旧结果
       setPlaySource(found);
       setStatus('播放中 · ' + sourceLabel(found.kind as 'library') + '（' + found.matchType + '）');
+      // 取链归因：落雪命中还是网易兜底（与音频请求共享服务端取链缓存）
+      const params = new URLSearchParams(found.url.split('?')[1] ?? '');
+      if (params.get('kind') && params.get('kind') !== 'library') {
+        api<{ upstream: string }>('/api/audio/attribution?' + params.toString())
+          .then(value => {
+            if (token !== playToken.current) return;
+            setUpstream(value.upstream);
+            if (value.upstream === 'none') setStatus('这条链路没有取到可用直链，请换一首或稍后重试');
+          })
+          .catch(() => undefined);
+      }
     } catch (error) {
       if (token !== playToken.current) return;
       setPlaySource(null);
@@ -320,7 +333,7 @@ function App() {
         {lyrics && <button className="lyrics-button" onClick={() => setLyricsOpen(true)}>歌词</button>}
       </div>
       <div className="player-state">
-        {playSource ? <span className="source-badge">{sourceLabel(playSource.kind as 'library')} · {playSource.matchType}</span> : current ? <span className="source-badge muted-badge">未找到可播放来源</span> : <span className="source-badge muted-badge">待播放</span>}
+        {playSource ? <span className="source-badge">{sourceLabel(playSource.kind as 'library')} · {playSource.matchType}{upstream ? ' · ' + upstreamLabel(upstream) : ''}</span> : current ? <span className="source-badge muted-badge">未找到可播放来源</span> : <span className="source-badge muted-badge">待播放</span>}
       </div>
       <audio ref={audioRef} preload="none"
         onTimeUpdate={() => setProgress(previous => ({ ...previous, time: audioRef.current?.currentTime ?? 0 }))}

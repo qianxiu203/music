@@ -1,4 +1,5 @@
 import { build } from 'esbuild';
+import { createDecipheriv } from 'node:crypto';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -37,8 +38,20 @@ const qqPlaylistJson = JSON.stringify({
 
 const kuwoSearchRaw = "{'TOTAL':'2','abslist':[{'MUSICRID':'MUSIC_kw-1','SONGNAME':'晴天&nbsp;(Live)','ARTIST':'周杰伦 / 翻唱团','ALBUM':'现场'},{'MUSICRID':'MUSIC_kw-2','SONGNAME':'倔强','ARTIST':'五月天','ALBUM':''}]}";
 
+/** 解开落雪 eapi 签名（params=<hex>），取出歌曲编号：同时验证垫片的 AES-128-ECB 签名正确 */
+function eapiSongId(body: string) {
+  const hex = body.slice('params='.length);
+  try {
+    const decipher = createDecipheriv('aes-128-ecb', Buffer.from('e82ckenh8dichen8', 'utf8'), null);
+    const raw = Buffer.concat([decipher.update(Buffer.from(hex, 'hex')), decipher.final()]).toString('utf8');
+    return raw.match(/"ids":"\[(\d+)\]"/)?.[1] ?? '';
+  } catch {
+    return '';
+  }
+}
+
 // 拦截 Worker 的全部出站请求
-function outbound(request: Request): Response {
+async function outbound(request: Request): Promise<Response> {
   const url = new URL(request.url);
   if (url.host === 'c.y.qq.com') return new Response(qqPlaylistJson, { headers: { 'content-type': 'application/json' } });
   if (url.host === 'search.kuwo.cn') return new Response(kuwoSearchRaw, { headers: { 'content-type': 'text/plain' } });
@@ -46,6 +59,21 @@ function outbound(request: Request): Response {
   if (url.host === 'music.163.com' && url.pathname.startsWith('/song/media/outer/url')) {
     const range = request.headers.get('range');
     return new Response(audioBytes.slice(0, 12), { status: range ? 206 : 200, headers: { 'content-type': 'audio/mpeg', ...(range ? { 'content-range': 'bytes 0-11/4180' } : {}) } });
+  }
+  if (url.host === 'interface3.music.163.com') {
+    // 网易官方 eapi 接口（落雪 wy 线路之一）：解密签名取歌曲编号，
+    // 编号 999999999 模拟"无可用链接"，其余返回直链
+    const songId = eapiSongId(await request.text());
+    if (songId === '999999999') return Response.json({ data: [] });
+    return Response.json({ data: [{ url: 'https://cdn.mock.test/song.mp3', code: 200, br: 320000, size: audioBytes.length }] });
+  }
+  if (url.host === 'cdn.mock.test') {
+    if (request.method === 'HEAD') return new Response(null, { headers: { 'content-type': 'audio/mpeg', 'content-length': String(audioBytes.length) } });
+    const range = request.headers.get('range');
+    return new Response(audioBytes.slice(0, range ? 12 : audioBytes.length), {
+      status: range ? 206 : 200,
+      headers: { 'content-type': 'audio/mpeg', ...(range ? { 'content-range': 'bytes 0-11/' + audioBytes.length } : {}) },
+    });
   }
   if (url.host === 'antiserver.kuwo.cn') {
     const range = request.headers.get('range');
@@ -72,7 +100,8 @@ beforeAll(async () => {
     workers: [{
       name: 'tingyu',
       compatibilityDate: '2025-09-01',
-      scriptPath: bundlePath,
+      // 以源码形式内联打包结果：部分 workerd 版本用 scriptPath 加载 ESM 会启动失败
+      script: readFileSync(bundlePath, 'utf8'),
       modules: true,
       bindings: { ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'admin-password-123', ALLOW_EXTERNAL_AUDIO: 'true' },
       d1Databases: { DB: 'tingyu' },
@@ -223,6 +252,34 @@ describe('搜索与播放', () => {
     const response = await call('/api/playback/resolve', post({ track: { id: 'none', title: '不存在的歌', artist: '无人演唱', source: 'qq' } }), adminCookie);
     expect(response.status).toBe(404);
     expect((await json(response)).error).toContain('没有可播放');
+  });
+  it('落雪取链命中：直链经字节验活后出流，Range 206 且报告来源', async () => {
+    const resolved = await json(await call('/api/playback/resolve', post({ track: { id: '190072', title: '黄昏', artist: '周传雄', source: 'netease' } }), adminCookie)) as { url: string; kind: string; matchType: string };
+    expect(resolved.kind).toBe('netease');
+    expect(resolved.matchType).toBe('编号匹配');
+    expect(resolved.url).toContain('kind=netease');
+    expect(resolved.url).toContain('id=190072');
+    expect(resolved.url).toContain('br=320');
+    expect(resolved.url).toContain('provider=lx');
+    const stream = await call(resolved.url, { headers: { range: 'bytes=0-11' } }, adminCookie);
+    expect(stream.status).toBe(206);
+    expect(stream.headers.get('x-tingyu-upstream')).toBe('lx');
+    expect(stream.headers.get('x-tingyu-detail')).toContain('lx 320k hit');
+    const bytes = new Uint8Array(await stream.arrayBuffer());
+    expect(bytes[0]).toBe(0x49); // ID3 头
+  });
+  it('落雪失败时降级网易 outer 并做字节验活', async () => {
+    const stream = await call('/api/audio?kind=netease&id=999999999&br=320&provider=lx&title=' + encodeURIComponent('黄昏') + '&artist=' + encodeURIComponent('周传雄'), { headers: { range: 'bytes=0-11' } }, adminCookie);
+    expect(stream.status).toBe(206);
+    expect(stream.headers.get('x-tingyu-upstream')).toBe('outer');
+    expect(stream.headers.get('x-tingyu-detail')).toContain('fallback netease outer');
+    const bytes = new Uint8Array(await stream.arrayBuffer());
+    expect(bytes[0]).toBe(0x49);
+  });
+  it('取链归因接口报告落雪命中', async () => {
+    const attribution = await json(await call('/api/audio/attribution?kind=netease&id=186016&br=320&provider=lx', undefined, adminCookie)) as { upstream: string; detail: string };
+    expect(attribution.upstream).toBe('lx');
+    expect(attribution.detail).toContain('落雪');
   });
   it('禁止路径穿越读取任意 R2 对象', async () => {
     const response = await call('/api/audio?kind=library&key=' + encodeURIComponent('../catalog.json'), undefined, adminCookie);

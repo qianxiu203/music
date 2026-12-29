@@ -1,6 +1,6 @@
 import { clearCookie, currentUser, equal, hash, signIn, signOut, validPassword, validUsername } from './auth';
-import { qqId, qqPlaylist, search } from './catalog';
-import { externalEnabled, library, proxyAudio, resolveLyrics, resolvePlayback, streamAudio, type MediaEnv } from './media';
+import { qqId, qqPlaylist, search, searchAll } from './catalog';
+import { audioAttribution, externalEnabled, library, lxEnabled, resolveLyrics, resolvePlayback, streamAudio, streamOnlineAudio, type MediaEnv } from './media';
 import { normalize, trackKey, type LyricsResult, type PlaybackResult, type Track, type User } from '../src/types';
 import { parseImportFile } from '../src/import';
 
@@ -22,6 +22,12 @@ function trackFrom(value: unknown): Track | null {
 
 const IMPORT_TRACK_LIMIT = 3000;
 const BATCH_CHUNK = 50;
+
+/** 音质参数：br=128 → 落雪 128k、br=320 → 落雪 320k（默认 320k） */
+const audioQuality = (url: URL) => url.searchParams.get('br') === '128' ? '128' : '320';
+
+/** 取链方式：默认走落雪（provider=direct 或落雪关闭时走平台直链） */
+const audioProvider = (url: URL, env: Env) => url.searchParams.get('provider') === 'direct' || !lxEnabled(env) ? 'direct' : 'lx';
 
 async function runChunked(db: D1Database, statements: D1PreparedStatement[]) {
   let changes = 0;
@@ -98,20 +104,39 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     if (!track) return error('歌曲信息无效');
     let onlineResults: Track[] | undefined;
     if (externalEnabled(env)) {
-      onlineResults = await search((track.title + ' ' + track.artist).trim()).catch(() => [] as Track[]);
+      // 歌曲自带酷我/网易编号时直接用编号取链，省掉一次搜索
+      const direct = (track.source === 'kuwo' || track.source === 'netease') && /^[0-9A-Za-z]{1,40}$/.test(track.id);
+      if (!direct) onlineResults = await searchAll((track.title + ' ' + track.artist).trim()).catch(() => [] as Track[]);
     }
     const result = await resolvePlayback(env, track, onlineResults);
     return result ? json(result) : error('没有可播放的音频来源：本地曲库没有这首歌，在线来源也未匹配到', 404);
+  }
+  if (route === 'GET /api/audio/attribution') {
+    // 取链归因：落雪命中还是网易兜底（前端展示用，取链结果与音频请求共享缓存）
+    if (!externalEnabled(env)) return error('未启用在线播放，请在部署配置中设置 ALLOW_EXTERNAL_AUDIO', 403);
+    const kind = url.searchParams.get('kind');
+    if (kind !== 'kuwo' && kind !== 'netease' && kind !== 'qq') return error('音频地址无效', 404);
+    const id = (url.searchParams.get('id') ?? '').replace(/[^0-9A-Za-z]/g, '');
+    if (!id) return error('缺少歌曲编号', 400);
+    const attribution = await audioAttribution({
+      kind, id, br: audioQuality(url), title: url.searchParams.get('title') ?? '', artist: url.searchParams.get('artist') ?? '',
+      range: null, useLx: audioProvider(url, env) !== 'direct',
+    });
+    return json(attribution);
   }
   if (route === 'GET /api/audio') {
     const kind = url.searchParams.get('kind');
     const range = request.headers.get('range');
     if (kind === 'library') return streamAudio(env, url.searchParams.get('key') ?? '', range);
-    if (kind === 'kuwo' || kind === 'netease') {
+    if (kind === 'kuwo' || kind === 'netease' || kind === 'qq') {
       if (!externalEnabled(env)) return error('未启用在线播放，请在部署配置中设置 ALLOW_EXTERNAL_AUDIO', 403);
       const id = (url.searchParams.get('id') ?? '').replace(/[^0-9A-Za-z]/g, '');
-      const proxied = id ? await proxyAudio(kind, id, range) : null;
-      return proxied ?? error('在线来源暂时没有返回音频，请稍后重试', 502);
+      if (!id) return error('缺少歌曲编号', 400);
+      const streamed = await streamOnlineAudio({
+        kind, id, br: audioQuality(url), title: url.searchParams.get('title') ?? '', artist: url.searchParams.get('artist') ?? '',
+        range, useLx: audioProvider(url, env) !== 'direct',
+      });
+      return streamed ?? error('在线来源暂时没有返回音频，请稍后重试', 502);
     }
     return error('音频地址无效', 404);
   }
