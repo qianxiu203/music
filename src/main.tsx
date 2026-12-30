@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { LyricsResult, PlaybackResult, Track, User } from './types';
 import { sourceLabel, trackKey, upstreamLabel } from './types';
+import { ATTEMPT_WATCHDOGS, TOTAL_ATTEMPT_MS, attemptLadder, attemptQuery, silentWavUrl, type AttemptResult } from './playback';
 import './style.css';
 
 type Playlist = { id: string; title: string; tracks?: Track[] };
@@ -65,6 +66,12 @@ function App() {
   // 每次播放自增，用于丢弃换歌前发出的旧请求/旧音频事件
   const playToken = useRef(0);
   const streamActive = useRef(false);
+  // 当前真实播放地址（绝对 URL）：媒体事件只认这一条，避免静音解锁片源误触发
+  const activeSrc = useRef('');
+  // 正在尝试的档位序号：归因结果只认最新一档，旧结果不覆盖新状态
+  const attemptIndex = useRef(-1);
+  // 音频元素是否已在用户手势里解锁过（iOS Safari 要求）
+  const unlocked = useRef(false);
 
   // toast 自动消失
   const [toastVisible, setToastVisible] = useState(false);
@@ -88,10 +95,109 @@ function App() {
     const audio = audioRef.current;
     if (audio) { audio.pause(); audio.removeAttribute('src'); audio.load(); }
     streamActive.current = false;
+    activeSrc.current = '';
     setPlaying(false);
     setUpstream('');
     setProgress({ time: 0, duration: 0 });
   };
+
+  /**
+   * iOS Safari 解锁：必须在用户手势的同一个任务里 play() 一次，否则后续自动播放会被拒。
+   * 用一段 0.1s 静音片源解锁，不出声、不影响正在播放的内容。
+   */
+  const unlockAudio = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio || unlocked.current) return Promise.resolve();
+    return new Promise<void>(resolve => {
+      let settled = false;
+      const finish = () => { if (settled) return; settled = true; clearTimeout(timer); audio.removeEventListener('playing', onPlaying); resolve(); };
+      const onPlaying = () => { unlocked.current = true; finish(); };
+      const timer = setTimeout(finish, 800);
+      audio.addEventListener('playing', onPlaying);
+      audio.src = silentWavUrl();
+      audio.load();
+      void audio.play().catch(() => finish());
+    });
+  }, []);
+
+  /**
+   * 一次起播尝试：等 'playing'（真正开始出声）算成功；
+   * 'error'（服务端 502 / 链路失效）与看门狗超时算失败。
+   */
+  const tryPlay = useCallback((audio: HTMLAudioElement, url: string, watchdogMs: number) => new Promise<AttemptResult>(resolve => {
+    let settled = false;
+    const finish = (result: AttemptResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      audio.removeEventListener('playing', onPlaying);
+      audio.removeEventListener('error', onError);
+      resolve(result);
+    };
+    const onPlaying = () => finish('playing');
+    const onError = () => finish('error');
+    const timer = setTimeout(() => finish('timeout'), watchdogMs);
+    audio.addEventListener('playing', onPlaying);
+    audio.addEventListener('error', onError);
+    audio.src = url;
+    audio.load();
+    void audio.play().catch(error => {
+      // 换源时旧的 play() 会被 AbortError 打断；只有 NotAllowedError 才是真的被浏览器拦下
+      if ((error as { name?: string } | undefined)?.name === 'NotAllowedError') finish('blocked');
+    });
+  }), []);
+
+  /**
+   * 逐档尝试播放：失败就换新链 → 换音质 → 换来源。
+   * 上游抽一次风（实测命中率约 5/6）时自动重试，不再一次失败就放弃。
+   */
+  const runAttempts = useCallback(async (token: number, source: PlaySource) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const base = new URL(source.url, window.location.origin).href;
+    const plans = attemptLadder(base);
+    const deadline = Date.now() + TOTAL_ATTEMPT_MS;
+    let reason = '';
+    for (let index = 0; index < plans.length; index += 1) {
+      if (token !== playToken.current) return;
+      const remain = deadline - Date.now();
+      if (remain <= 0) break;
+      const plan = plans[index];
+      const query = attemptQuery(base, plan);
+      const audioUrl = new URL('/api/audio?' + query, window.location.origin).href;
+      attemptIndex.current = index;
+      setStatus(index === 0
+        ? '已找到播放地址，正在加载音频…'
+        : '正在重试（' + index + '/' + (plans.length - 1) + '·' + plan.label + '）…');
+      streamActive.current = true;
+      activeSrc.current = audioUrl;
+      // 取链归因：与音频请求共用同一次服务端取链（同样的 t 与 budget），说明命中的是哪条链路
+      void api<{ upstream: string; detail: string }>('/api/audio/attribution?' + query)
+        .then(value => {
+          if (token !== playToken.current || attemptIndex.current !== index) return;
+          setUpstream(value.upstream);
+          if (value.upstream === 'none') reason = value.detail;
+        })
+        .catch(() => undefined);
+      const watchdog = Math.min(ATTEMPT_WATCHDOGS[index] ?? 8000, Math.max(1000, deadline - Date.now()));
+      const result = await tryPlay(audio, audioUrl, watchdog);
+      if (token !== playToken.current) return;
+      streamActive.current = false;
+      if (result === 'playing') {
+        setPlaying(true);
+        setStatus('播放中 · ' + sourceLabel(source.kind as 'library') + '（' + source.matchType + '）');
+        return;
+      }
+      if (result === 'blocked') {
+        setStatus('浏览器拦截了自动播放，请点右下角的播放键');
+        return;
+      }
+      activeSrc.current = '';
+      audio.pause();
+    }
+    setPlaying(false);
+    setStatus('这条链路暂时没有可用直链' + (reason ? '：' + reason : '') + '。请稍后重试或换一首');
+  }, [tryPlay]);
 
   const play = useCallback(async (track: Track) => {
     const token = ++playToken.current;
@@ -99,41 +205,22 @@ function App() {
     setLyrics(null);
     setLyricsOpen(false);
     stopAudio();
+    // 解锁必须发生在用户手势的同一个任务里
+    const unlock = unlockAudio();
     setStatus('正在寻找可播放的来源…');
     try {
       const found = await api<PlaybackResult>('/api/playback/resolve', post({ track }));
       if (token !== playToken.current) return; // 已切换到别的歌，丢弃旧结果
       setPlaySource(found);
-      setStatus('播放中 · ' + sourceLabel(found.kind as 'library') + '（' + found.matchType + '）');
-      // 取链归因：落雪命中还是网易兜底（与音频请求共享服务端取链缓存）
-      const params = new URLSearchParams(found.url.split('?')[1] ?? '');
-      if (params.get('kind') && params.get('kind') !== 'library') {
-        api<{ upstream: string }>('/api/audio/attribution?' + params.toString())
-          .then(value => {
-            if (token !== playToken.current) return;
-            setUpstream(value.upstream);
-            if (value.upstream === 'none') setStatus('这条链路没有取到可用直链，请换一首或稍后重试');
-          })
-          .catch(() => undefined);
-      }
+      await unlock;
+      if (token !== playToken.current) return;
+      await runAttempts(token, found);
     } catch (error) {
       if (token !== playToken.current) return;
       setPlaySource(null);
       setStatus(error instanceof Error ? error.message : '这首歌暂时无法播放');
     }
-  }, []);
-
-  // audioUrl 变化时自动起播
-  useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio || !playSource) return;
-    streamActive.current = true;
-    audio.src = playSource.url;
-    audio.load();
-    void audio.play().then(() => {
-      if (playToken.current && audio.src) setPlaying(true);
-    }).catch(() => { if (streamActive.current) setStatus('浏览器阻止了自动播放，请点击播放键'); });
-  }, [playSource]);
+  }, [runAttempts, unlockAudio]);
 
   // 歌词加载：等播放来源确定后再查（避免与解析请求并发打上游），不阻塞播放
   useEffect(() => {
@@ -323,7 +410,14 @@ function App() {
       <div className="player-song"><div className="mini-cover">{current?.title.slice(0, 1) ?? '♫'}</div><div><b>{current?.title ?? '选择一首歌'}</b><small>{current?.artist ?? '搜索后开始聆听'}</small></div></div>
       <div className="player-center">
         <button className="player-skip" title="上一首" disabled={!current} onClick={() => step(-1)}>⏮</button>
-        <button className="player-play" disabled={!playSource || !current} onClick={() => { const audio = audioRef.current; if (!audio) return; if (audio.paused) void audio.play().then(() => setPlaying(true)).catch(() => setStatus('播放失败，这首歌可能暂时不可用')); else { audio.pause(); setPlaying(false); } }}>{playing ? '⏸' : '▶'}</button>
+        <button className="player-play" disabled={!playSource || !current} onClick={() => {
+          const audio = audioRef.current;
+          if (!audio) return;
+          if (playing && !audio.paused) { audio.pause(); setPlaying(false); return; }
+          // 之前失败过（地址失效）：重新走一遍取链与尝试
+          if ((!audio.src || audio.error) && current) { void play(current); return; }
+          void audio.play().then(() => setPlaying(true)).catch(() => setStatus('播放失败，这首歌可能暂时不可用'));
+        }}>{playing ? '⏸' : '▶'}</button>
         <button className="player-skip" title="下一首" disabled={!current} onClick={() => step(1)}>⏭</button>
         <div className="player-progress">
           <span className="time">{formatTime(progress.time)}</span>
@@ -338,9 +432,23 @@ function App() {
       <audio ref={audioRef} preload="none"
         onTimeUpdate={() => setProgress(previous => ({ ...previous, time: audioRef.current?.currentTime ?? 0 }))}
         onDurationChange={() => setProgress(previous => ({ ...previous, duration: audioRef.current?.duration ?? 0 }))}
-        onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
-        onError={() => { if (streamActive.current) { streamActive.current = false; setPlaying(false); setStatus('音频加载失败，来源可能已失效，请重试或换一首'); } }}
-        onEnded={() => step(1)}
+        onPlay={() => { const audio = audioRef.current; if (audio && activeSrc.current && audio.currentSrc === activeSrc.current) setPlaying(true); }}
+        onPause={() => { const audio = audioRef.current; if (audio && activeSrc.current && audio.currentSrc === activeSrc.current) setPlaying(false); }}
+        onError={() => {
+          // 尝试进行中的错误交给尝试流程（tryPlay 的 error 监听器）处理
+          if (streamActive.current) return;
+          const audio = audioRef.current;
+          if (!audio || !activeSrc.current || audio.currentSrc !== activeSrc.current) return;
+          activeSrc.current = '';
+          setPlaying(false);
+          setStatus('音频加载失败，来源可能已失效，请重试或换一首');
+        }}
+        onEnded={() => {
+          const audio = audioRef.current;
+          // 静音解锁片源播完不换歌
+          if (!audio || audio.currentSrc.startsWith('data:')) return;
+          if (activeSrc.current && audio.currentSrc === activeSrc.current) step(1);
+        }}
       />
     </footer>
     {lyricsOpen && <div className="modal-backdrop lyrics-modal" onClick={event => { if (event.target === event.currentTarget) setLyricsOpen(false); }}>

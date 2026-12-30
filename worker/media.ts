@@ -1,5 +1,5 @@
 import { externalLyrics, matchSearch, matchTrack } from './catalog';
-import { getOnlineChain, invalidateOnlineChain, type OnlineChainOptions, type UpstreamKind } from './chain';
+import { getOnlineChainOutcome, invalidateOnlineChain, type OnlineChainOptions, type UpstreamKind } from './chain';
 import type { LyricsResult, PlaybackResult, Track } from '../src/types';
 import { boundFetch, detectAudioKind, isAudio, openUpstream, PROBE_BYTES, refererFor, type UpstreamStream } from './upstream';
 
@@ -33,35 +33,41 @@ export interface OnlineStreamOptions extends OnlineChainOptions {
 const STREAM_TIMEOUT_MS = 6000;
 
 /**
- * 在线播放：取链（落雪双音质竞速，失败降级网易 outer）后按浏览器的 Range 出流。
+ * 在线播放：取链（injahow 与落雪双源竞速，失败降级网易 outer）后按浏览器的 Range 出流。
  * 取链只在点播放时发生；直链在出流前再做一次字节验活，失效时重新取链。
  */
 export async function streamOnlineAudio(options: OnlineStreamOptions): Promise<Response | null> {
   const fetcher = boundFetch(options.fetcher ?? fetch);
   // 取链与归因接口共用同一个 in-flight Promise：同一首歌同一时刻只取一次链
-  const chain = await getOnlineChain({ ...options, fetcher });
-  if (!chain) return null;
-  const stream = await openUpstream(chain.url, options.range, { fetcher, referer: refererFor(chain.url), timeoutMs: STREAM_TIMEOUT_MS });
-  if (stream) return audioResponse(stream, chain.upstream, chain.detailEn);
+  const outcome = await getOnlineChainOutcome({ ...options, fetcher });
+  if (!outcome.chain) return null;
+  const stream = await openUpstream(outcome.chain.url, options.range, { fetcher, referer: refererFor(outcome.chain.url), timeoutMs: STREAM_TIMEOUT_MS });
+  if (stream) return audioResponse(stream, outcome.chain.upstream, outcome.chain.detailEn);
   // 缓存里的直链已失效：作废缓存重新取一次
   invalidateOnlineChain(options);
-  const retry = await getOnlineChain({ ...options, fetcher });
-  if (!retry) return null;
-  const retryStream = await openUpstream(retry.url, options.range, { fetcher, referer: refererFor(retry.url), timeoutMs: STREAM_TIMEOUT_MS });
-  return retryStream ? audioResponse(retryStream, retry.upstream, retry.detailEn) : null;
+  const retry = await getOnlineChainOutcome({ ...options, fetcher });
+  if (!retry.chain) return null;
+  const retryStream = await openUpstream(retry.chain.url, options.range, { fetcher, referer: refererFor(retry.chain.url), timeoutMs: STREAM_TIMEOUT_MS });
+  return retryStream ? audioResponse(retryStream, retry.chain.upstream, retry.chain.detailEn) : null;
 }
 
-/** 取链归因查询：落雪命中还是网易兜底（前端展示用，与音频请求共享同一个取链 Promise） */
+/**
+ * 取链归因查询：落雪命中还是网易兜底（前端展示用，与音频请求共享同一个取链 Promise）
+ * 取链失败时返回每条线路的原因（notes），页面据此提示"哪条链路没成"，而不是一句"没有可用直链"。
+ */
 export async function audioAttribution(options: OnlineStreamOptions): Promise<{ upstream: UpstreamKind | 'none'; detail: string }> {
-  const chain = await getOnlineChain({ ...options });
-  return chain ? { upstream: chain.upstream, detail: chain.detail } : { upstream: 'none', detail: '没有可用直链' };
+  const outcome = await getOnlineChainOutcome({ ...options });
+  if (outcome.chain) return { upstream: outcome.chain.upstream, detail: outcome.chain.detail };
+  return { upstream: 'none', detail: outcome.notes.length ? outcome.notes.join('；') : '没有可用直链' };
 }
 
 /** 把上游流组装成带来源标记的音频响应（detail 必须是 ASCII：HTTP 头只承载 ASCII） */
 export function audioResponse(stream: UpstreamStream, upstream: UpstreamKind, detail = '') {
   const headers = new Headers({ 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, no-store', 'X-Tingyu-Upstream': upstream });
   if (detail) headers.set('X-Tingyu-Detail', detail.slice(0, 240));
-  headers.set('Content-Type', stream.contentType.startsWith('audio/') ? stream.contentType : 'audio/mpeg');
+  // 上游常带 "audio/mpeg; charset=UTF-8"，Safari 对媒体类型更严，去掉 charset 参数
+  const mediaType = stream.contentType.split(';')[0].trim().toLowerCase();
+  headers.set('Content-Type', mediaType.startsWith('audio/') ? mediaType : 'audio/mpeg');
   if (stream.status === 206) {
     if (stream.contentRange) headers.set('Content-Range', stream.contentRange);
     if (stream.contentLength) headers.set('Content-Length', stream.contentLength);

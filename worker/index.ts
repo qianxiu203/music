@@ -1,4 +1,5 @@
 import { clearCookie, currentUser, equal, hash, signIn, signOut, validPassword, validUsername } from './auth';
+import { CHAIN_BUDGET_MS } from './chain';
 import { qqId, qqPlaylist, search, searchAll } from './catalog';
 import { audioAttribution, externalEnabled, injahowEnabled, library, lxEnabled, resolveLyrics, resolvePlayback, streamAudio, streamOnlineAudio, type MediaEnv } from './media';
 import { normalize, trackKey, type LyricsResult, type PlaybackResult, type Track, type User } from '../src/types';
@@ -28,6 +29,19 @@ const audioQuality = (url: URL) => url.searchParams.get('br') === '128' ? '128' 
 
 /** 取链方式：默认走落雪（provider=direct 或落雪关闭时走平台直链） */
 const audioProvider = (url: URL, env: Env) => url.searchParams.get('provider') === 'direct' || !lxEnabled(env) ? 'direct' : 'lx';
+
+/**
+ * 本次取链的总预算上限（毫秒）：前端重试时会传更小的预算，让失败快速结束而不是长时间死等。
+ * 与归因接口必须取同一个值，否则两个接口的取链键不同、不会共用同一次上游取链。
+ */
+const audioBudget = (url: URL) => {
+  const raw = Number(url.searchParams.get('budget'));
+  if (!Number.isFinite(raw) || raw <= 0) return undefined;
+  return Math.max(2000, Math.min(CHAIN_BUDGET_MS, Math.round(raw)));
+};
+
+/** 重试标记：前端重试时换一个 t，服务端按新标记重新取链而不是复用旧链 */
+const audioNonce = (url: URL) => url.searchParams.get('t') ?? '';
 
 async function runChunked(db: D1Database, statements: D1PreparedStatement[]) {
   let changes = 0;
@@ -121,6 +135,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const attribution = await audioAttribution({
       kind, id, br: audioQuality(url), title: url.searchParams.get('title') ?? '', artist: url.searchParams.get('artist') ?? '',
       range: null, useLx: audioProvider(url, env) !== 'direct', useInjahow: injahowEnabled(env),
+      nonce: audioNonce(url), budgetMs: audioBudget(url),
     });
     return json(attribution);
   }
@@ -135,6 +150,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
       const streamed = await streamOnlineAudio({
         kind, id, br: audioQuality(url), title: url.searchParams.get('title') ?? '', artist: url.searchParams.get('artist') ?? '',
         range, useLx: audioProvider(url, env) !== 'direct', useInjahow: injahowEnabled(env),
+        nonce: audioNonce(url), budgetMs: audioBudget(url),
       });
       return streamed ?? error('在线来源暂时没有返回音频，请稍后重试', 502);
     }
