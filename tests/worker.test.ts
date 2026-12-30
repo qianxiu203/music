@@ -50,6 +50,22 @@ function eapiSongId(body: string) {
   }
 }
 
+/** 解开落雪 eapi 签名，取出请求音质（level：exhigh=320k、standard=128k） */
+function eapiLevel(body: string) {
+  const hex = body.slice('params='.length);
+  try {
+    const decipher = createDecipheriv('aes-128-ecb', Buffer.from('e82ckenh8dichen8', 'utf8'), null);
+    const raw = Buffer.concat([decipher.update(Buffer.from(hex, 'hex')), decipher.final()]).toString('utf8');
+    const text = raw.split('-36cd479b6b5-')[1] ?? '';
+    return (JSON.parse(text) as { level?: string }).level ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/** 落雪后端请求计数：用于验证"同一首歌只取一次链" */
+let lxBackendCalls = 0;
+
 // 拦截 Worker 的全部出站请求
 async function outbound(request: Request): Promise<Response> {
   const url = new URL(request.url);
@@ -62,9 +78,12 @@ async function outbound(request: Request): Promise<Response> {
   }
   if (url.host === 'interface3.music.163.com') {
     // 网易官方 eapi 接口（落雪 wy 线路之一）：解密签名取歌曲编号，
-    // 编号 999999999 模拟"无可用链接"，其余返回直链
-    const songId = eapiSongId(await request.text());
+    // 编号 999999999 模拟"无可用链接"，987654 模拟"320k 无链、128k 有链"，其余返回直链
+    lxBackendCalls += 1;
+    const body = await request.text();
+    const songId = eapiSongId(body);
     if (songId === '999999999') return Response.json({ data: [] });
+    if (songId === '987654' && eapiLevel(body) === 'exhigh') return Response.json({ data: [] });
     return Response.json({ data: [{ url: 'https://cdn.mock.test/song.mp3', code: 200, br: 320000, size: audioBytes.length }] });
   }
   if (url.host === 'cdn.mock.test') {
@@ -281,6 +300,34 @@ describe('搜索与播放', () => {
     expect(attribution.upstream).toBe('lx');
     expect(attribution.detail).toContain('落雪');
   });
+  it('320k 无链时并行降级 128k，先拿到链就先出流', async () => {
+    const startedAt = Date.now();
+    const stream = await call('/api/audio?kind=netease&id=987654&br=320&provider=lx', { headers: { range: 'bytes=0-11' } }, adminCookie);
+    const elapsed = Date.now() - startedAt;
+    expect(stream.status).toBe(206);
+    expect(stream.headers.get('x-tingyu-upstream')).toBe('lx');
+    expect(stream.headers.get('x-tingyu-detail')).toContain('lx 128k hit');
+    const bytes = new Uint8Array(await stream.arrayBuffer());
+    expect(bytes[0]).toBe(0x49);
+    // 320k 线路失败不拖住首播：优先窗内拿不到 320k 就用 128k
+    expect(elapsed).toBeLessThan(4000);
+  }, 20000);
+  it('音频与归因接口并发时只取一次链', async () => {
+    lxBackendCalls = 0;
+    const audio = call('/api/audio?kind=netease&id=dedup-song&br=320&provider=lx', { headers: { range: 'bytes=0-11' } }, adminCookie);
+    const attribution = call('/api/audio/attribution?kind=netease&id=dedup-song&br=320&provider=lx', undefined, adminCookie);
+    const [stream, report] = await Promise.all([audio, attribution]);
+    expect(stream.status).toBe(206);
+    expect((await json(report) as { upstream: string }).upstream).toBe('lx');
+    const concurrentCalls = lxBackendCalls;
+    // 单独取一次链的基准（两条音质线路各一次后端请求）
+    lxBackendCalls = 0;
+    await call('/api/audio?kind=netease&id=solo-song&br=320&provider=lx', { headers: { range: 'bytes=0-11' } }, adminCookie);
+    const soloCalls = lxBackendCalls;
+    expect(soloCalls).toBeGreaterThan(0);
+    // 两个接口共用同一次取链：并发请求不会把上游请求量翻倍
+    expect(concurrentCalls).toBe(soloCalls);
+  }, 20000);
   it('禁止路径穿越读取任意 R2 对象', async () => {
     const response = await call('/api/audio?kind=library&key=' + encodeURIComponent('../catalog.json'), undefined, adminCookie);
     expect(response.status).toBe(404);

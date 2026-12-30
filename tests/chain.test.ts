@@ -1,0 +1,233 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  CHAIN_BUDGET_MS,
+  PREFER_QUALITY_WINDOW_MS,
+  chainKey,
+  getOnlineChain,
+  resetOnlineChainCache,
+  resolveOnlineChain,
+  type OnlineChainOptions,
+} from '../worker/chain';
+import { audioAttribution, streamOnlineAudio } from '../worker/media';
+import type { LxResolveOptions, LxResolveResult } from '../worker/lx/lx-runtime';
+
+/** 最小可用 MP3：ID3 头 + MPEG 帧 */
+function tinyMp3() {
+  const header = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  const frame = new Uint8Array(417);
+  frame[0] = 0xff; frame[1] = 0xfb; frame[2] = 0x90; frame[3] = 0x00;
+  const frames = new Uint8Array(417 * 10);
+  for (let i = 0; i < 10; i++) frames.set(frame, i * 417);
+  const mp3 = new Uint8Array(header.length + frames.length);
+  mp3.set(header, 0); mp3.set(frames, header.length);
+  return mp3;
+}
+
+const audioBytes = tinyMp3();
+
+/** 可取消的等待：竞速落败的线路靠 abort 提前结束 */
+const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>(resolve => {
+  const timer = setTimeout(resolve, ms);
+  signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+});
+
+/** 假上游：音频 CDN 返回音频字节（支持 Range），其余一律拒绝 */
+const fakeFetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = String(input);
+  const range = new Headers(init?.headers).get('range');
+  if (url.startsWith('https://cdn.test/') || url.startsWith('https://music.163.com/song/media/outer/url')) {
+    const body = range ? audioBytes.slice(0, 12) : audioBytes;
+    return new Response(body, {
+      status: range ? 206 : 200,
+      headers: { 'content-type': 'audio/mpeg', ...(range ? { 'content-range': 'bytes 0-11/' + audioBytes.length } : {}) },
+    });
+  }
+  return new Response('blocked', { status: 403 });
+}) as unknown as typeof fetch;
+
+/** 全拒绝的假上游：用于验证"确实没有任何链路"的场景 */
+const blockedFetcher = (async () => new Response('blocked', { status: 403 })) as unknown as typeof fetch;
+
+/** 只放行音频 CDN 的假上游：落雪链路可用，网易 outer 兜底不可用 */
+const cdnOnlyFetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = String(input);
+  const range = new Headers(init?.headers).get('range');
+  if (url.startsWith('https://cdn.test/')) {
+    const body = range ? audioBytes.slice(0, 12) : audioBytes;
+    return new Response(body, { status: range ? 206 : 200, headers: { 'content-type': 'audio/mpeg' } });
+  }
+  return new Response('blocked', { status: 403 });
+}) as unknown as typeof fetch;
+
+/** 构造一个落雪取链替身：按音质返回不同结果 */
+function lxStub(handlers: Record<string, (options: LxResolveOptions) => Promise<LxResolveResult | null>>) {
+  const calls: string[] = [];
+  const resolve = async (options: LxResolveOptions) => {
+    calls.push(options.quality);
+    const handler = handlers[options.quality];
+    return handler ? handler(options) : null;
+  };
+  return { calls, resolve };
+}
+
+const hit = (url: string) => (async (options: LxResolveOptions): Promise<LxResolveResult> => ({
+  url,
+  platform: options.platform,
+  quality: options.quality,
+  elapsedMs: 5,
+  declaredSources: {},
+}));
+
+const baseOptions: OnlineChainOptions = { kind: 'netease', id: 'unit-1', br: '320', useLx: true, fetcher: fakeFetcher };
+
+beforeEach(() => {
+  resetOnlineChainCache();
+});
+
+describe('320k / 128k 并行竞速', () => {
+  it('备选音质先到链时先用备选音质，320k 不拖住首播', async () => {
+    const stub = lxStub({
+      '320k': async (options) => { await sleep(2500, options.signal); return null; },
+      '128k': hit('https://cdn.test/128.mp3'),
+    });
+    const startedAt = Date.now();
+    const chain = await resolveOnlineChain({ ...baseOptions, id: 'race-128-first', lxResolve: stub.resolve });
+    const elapsed = Date.now() - startedAt;
+    expect(chain?.url).toBe('https://cdn.test/128.mp3');
+    expect(chain?.quality).toBe('128k');
+    expect(chain?.upstream).toBe('lx');
+    // 优先窗内拿不到 320k 就要先行，不等 320k 的整条预算
+    expect(elapsed).toBeLessThan(PREFER_QUALITY_WINDOW_MS + 600);
+    expect(stub.calls.sort()).toEqual(['128k', '320k']);
+  });
+
+  it('320k 在优先窗内到链时采用 320k', async () => {
+    const stub = lxStub({
+      '320k': async (options) => { await sleep(150, options.signal); return hit('https://cdn.test/320.mp3')(options); },
+      '128k': hit('https://cdn.test/128.mp3'),
+    });
+    const chain = await resolveOnlineChain({ ...baseOptions, id: 'race-320-in-window', lxResolve: stub.resolve });
+    expect(chain?.url).toBe('https://cdn.test/320.mp3');
+    expect(chain?.quality).toBe('320k');
+    expect(chain?.detail).toContain('落雪 320k 命中');
+  });
+
+  it('320k 超出优先窗时 128k 先行', async () => {
+    const stub = lxStub({
+      '320k': async (options) => { await sleep(PREFER_QUALITY_WINDOW_MS + 600, options.signal); return hit('https://cdn.test/320.mp3')(options); },
+      '128k': hit('https://cdn.test/128.mp3'),
+    });
+    const startedAt = Date.now();
+    const chain = await resolveOnlineChain({ ...baseOptions, id: 'race-320-late', lxResolve: stub.resolve });
+    const elapsed = Date.now() - startedAt;
+    expect(chain?.url).toBe('https://cdn.test/128.mp3');
+    expect(chain?.quality).toBe('128k');
+    expect(elapsed).toBeLessThan(PREFER_QUALITY_WINDOW_MS + 600);
+  });
+
+  it('请求 128k 时优先窗内采用 128k', async () => {
+    const stub = lxStub({
+      '320k': async (options) => { await sleep(120, options.signal); return hit('https://cdn.test/320.mp3')(options); },
+      '128k': hit('https://cdn.test/128.mp3'),
+    });
+    const chain = await resolveOnlineChain({ ...baseOptions, id: 'race-128-requested', br: '128', lxResolve: stub.resolve });
+    expect(chain?.quality).toBe('128k');
+    expect(chain?.url).toBe('https://cdn.test/128.mp3');
+  });
+});
+
+describe('同歌取链去重', () => {
+  it('同一首歌同时只取一次链（两条音质线路各一次）', async () => {
+    const stub = lxStub({ '320k': hit('https://cdn.test/320.mp3'), '128k': hit('https://cdn.test/128.mp3') });
+    const options: OnlineChainOptions = { ...baseOptions, id: 'dedup-1', title: '黄昏', artist: '周传雄', lxResolve: stub.resolve };
+    const [first, second] = await Promise.all([getOnlineChain(options), getOnlineChain(options)]);
+    expect(first).toBe(second);
+    expect(first?.url).toBeTruthy();
+    // 只有一次取链：两条音质线路各跑一次，而不是两次取链（四次线路）
+    expect(stub.calls.length).toBe(2);
+  });
+
+  it('取链结果缓存复用，再次请求不再取链', async () => {
+    const stub = lxStub({ '320k': hit('https://cdn.test/320.mp3'), '128k': hit('https://cdn.test/128.mp3') });
+    const options: OnlineChainOptions = { ...baseOptions, id: 'dedup-2', lxResolve: stub.resolve };
+    await getOnlineChain(options);
+    const afterFirst = stub.calls.length;
+    await getOnlineChain(options);
+    expect(stub.calls.length).toBe(afterFirst);
+  });
+
+  it('不同歌曲各自取链', async () => {
+    const stub = lxStub({ '320k': hit('https://cdn.test/320.mp3'), '128k': hit('https://cdn.test/128.mp3') });
+    await getOnlineChain({ ...baseOptions, id: 'dedup-a', lxResolve: stub.resolve });
+    const afterFirst = stub.calls.length;
+    await getOnlineChain({ ...baseOptions, id: 'dedup-b', lxResolve: stub.resolve });
+    expect(stub.calls.length).toBeGreaterThan(afterFirst);
+  });
+
+  it('取链失败不留在缓存里，下次请求重新取链', async () => {
+    let unavailable = true;
+    const options: OnlineChainOptions = {
+      ...baseOptions,
+      id: 'dedup-fail',
+      fetcher: cdnOnlyFetcher,
+      lxResolve: async (lxOptions) => (unavailable ? null : hit('https://cdn.test/320.mp3')(lxOptions)),
+    };
+    expect(await getOnlineChain(options)).toBeNull();
+    unavailable = false;
+    const retry = await getOnlineChain(options);
+    expect(retry?.url).toBe('https://cdn.test/320.mp3');
+  });
+
+  it('缓存键只认歌曲与取链方式，接口参数一致即共用', () => {
+    const audio = { kind: 'netease', id: 'key-1', br: '320', useLx: true, title: '黄昏', artist: '周传雄' } as const;
+    const attribution = { kind: 'netease', id: 'key-1', br: '320', useLx: true, title: '黄昏', artist: '周传雄' } as const;
+    expect(chainKey(audio)).toBe(chainKey(attribution));
+    expect(chainKey({ ...audio, id: 'key-2' })).not.toBe(chainKey(audio));
+  });
+});
+
+describe('音频接口与归因接口共用同一次取链', () => {
+  it('并发请求时上游只被取链一次', async () => {
+    const stub = lxStub({ '320k': hit('https://cdn.test/320.mp3'), '128k': hit('https://cdn.test/128.mp3') });
+    const options = { ...baseOptions, id: 'shared-1', title: '黄昏', artist: '周传雄', lxResolve: stub.resolve };
+    const [stream, attribution] = await Promise.all([
+      streamOnlineAudio({ ...options, range: 'bytes=0-11' }),
+      audioAttribution({ ...options, range: null }),
+    ]);
+    expect(stream?.status).toBe(206);
+    expect(attribution.upstream).toBe('lx');
+    expect(attribution.detail).toContain('落雪');
+    // 两个接口共用同一次取链：两条音质线路各一次
+    expect(stub.calls.length).toBe(2);
+  });
+});
+
+describe('取链预算', () => {
+  it('所有线路都无链时在总预算内结束', async () => {
+    const stub = lxStub({ '320k': async () => null, '128k': async () => null });
+    const startedAt = Date.now();
+    const chain = await resolveOnlineChain({ ...baseOptions, id: 'budget-1', fetcher: cdnOnlyFetcher, lxResolve: stub.resolve });
+    const elapsed = Date.now() - startedAt;
+    expect(chain).toBeNull();
+    expect(elapsed).toBeLessThan(CHAIN_BUDGET_MS + 500);
+  });
+
+  it('落雪无链时降级网易 outer', async () => {
+    const stub = lxStub({ '320k': async () => null, '128k': async () => null });
+    const chain = await resolveOnlineChain({ ...baseOptions, id: 'budget-2', lxResolve: stub.resolve });
+    expect(chain?.upstream).toBe('outer');
+    expect(chain?.url).toContain('music.163.com/song/media/outer/url');
+  });
+
+  it('线路超时也不超过单线路预算', async () => {
+    const stub = lxStub({
+      '320k': async (options) => { await sleep(10_000, options.signal); return null; },
+      '128k': async (options) => { await sleep(10_000, options.signal); return null; },
+    });
+    const startedAt = Date.now();
+    const chain = await resolveOnlineChain({ ...baseOptions, id: 'budget-3', fetcher: blockedFetcher, lxResolve: stub.resolve });
+    const elapsed = Date.now() - startedAt;
+    expect(chain).toBeNull();
+    expect(elapsed).toBeLessThan(CHAIN_BUDGET_MS + 500);
+  });
+});

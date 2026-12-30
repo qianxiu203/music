@@ -188,9 +188,9 @@ const searchProviders = (query: string): SearchProvider[] => [metingProvider(que
 /** 单个来源的查询结果：available 表示服务可达（空结果也算可达） */
 type ProviderResult = { available: boolean; tracks: Track[] };
 
-async function runProvider(provider: SearchProvider, fetcher: typeof fetch): Promise<ProviderResult> {
+async function runProvider(provider: SearchProvider, fetcher: typeof fetch, timeoutMs = 3500): Promise<ProviderResult> {
   try {
-    const response = await fetcher(provider.url, { headers: { referer: provider.referer, 'user-agent': BROWSER_UA }, signal: AbortSignal.timeout(3500) });
+    const response = await fetcher(provider.url, { headers: { referer: provider.referer, 'user-agent': BROWSER_UA }, signal: AbortSignal.timeout(timeoutMs) });
     if (!response.ok) return { available: false, tracks: [] };
     const payload: unknown = provider.text ? parseKuwo(await response.text()) : await response.json();
     if (item(payload).code === -462) return { available: true, tracks: [] };
@@ -219,11 +219,11 @@ export async function searchKuwo(query: string, fetcher = fetch): Promise<Track[
   return (await runProvider(kuwoProvider(query), fetcher)).tracks;
 }
 
-/** 只搜网易（落雪失败后找网易编号做 outer 兜底用） */
-export async function searchNetease(query: string, fetcher = fetch): Promise<Track[]> {
-  const meting = await runProvider(metingProvider(query), fetcher);
+/** 只搜网易（落雪失败后找网易编号做 outer 兜底用）；timeoutMs 供取链链路的总预算约束 */
+export async function searchNetease(query: string, fetcher = fetch, timeoutMs = 3500): Promise<Track[]> {
+  const meting = await runProvider(metingProvider(query), fetcher, timeoutMs);
   if (meting.tracks.length) return meting.tracks;
-  return (await runProvider(neteasePcProvider(query), fetcher)).tracks;
+  return (await runProvider(neteasePcProvider(query), fetcher, timeoutMs)).tracks;
 }
 
 /** 并集合并多个来源（播放解析用：按歌名+歌手精确匹配，避免同名错配） */

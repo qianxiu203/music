@@ -83,6 +83,10 @@ export interface LxResolveOptions {
   timeoutMs?: number;
   /** 单个后端请求上限（毫秒） */
   backendTimeoutMs?: number;
+  /** 落雪调度器预算覆盖（总预算、单线路超时、错峰延迟、内部自检超时） */
+  schedulerConfig?: Record<string, number>;
+  /** 外部取消信号：320k/128k 竞速时，落败的线路据此取消在途请求 */
+  signal?: AbortSignal;
   /** 日志通道 */
   log?: (message: string, ...rest: unknown[]) => void;
   /** 出站请求实现（测试可注入） */
@@ -103,9 +107,9 @@ export interface LxResolveResult {
 }
 
 /** 整次取链预算上限：源脚本内部还有 provider 级预算，这里只做外层兜底 */
-const TOTAL_TIMEOUT_MS = 14000;
+const TOTAL_TIMEOUT_MS = 3600;
 /** 单个后端请求上限 */
-const BACKEND_TIMEOUT_MS = 4000;
+const BACKEND_TIMEOUT_MS = 2200;
 
 /**
  * 通过落雪源取链。失败返回 null（调用方按 outer 兜底）。
@@ -117,6 +121,13 @@ export async function resolveLxUrl(options: LxResolveOptions): Promise<LxResolve
   const deadlineAt = startedAt + timeoutMs;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  // 外部取消（竞速落败）同样要中止在途请求，避免上游连接空转
+  const external = options.signal;
+  const onExternalAbort = () => controller.abort();
+  if (external) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener('abort', onExternalAbort, { once: true });
+  }
   try {
     const shim = createLxShim(options.fetchImpl ?? fetch.bind(globalThis), {
       maxRequestTimeoutMs: options.backendTimeoutMs ?? BACKEND_TIMEOUT_MS,
@@ -124,7 +135,7 @@ export async function resolveLxUrl(options: LxResolveOptions): Promise<LxResolve
       signal: controller.signal,
       deadlineAt,
     });
-    const installed = installPdoneSource(shim.api, { deadlineAt });
+    const installed = installPdoneSource(shim.api, { deadlineAt, schedulerConfig: options.schedulerConfig });
     const musicInfo = buildMusicInfo(options.platform, options.id, options.title, options.artist);
     const raw = await installed.handler({
       action: 'musicUrl',
@@ -145,5 +156,6 @@ export async function resolveLxUrl(options: LxResolveOptions): Promise<LxResolve
     return null;
   } finally {
     clearTimeout(timer);
+    if (external) external.removeEventListener('abort', onExternalAbort);
   }
 }
