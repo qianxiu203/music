@@ -227,8 +227,8 @@ export async function searchNetease(query: string, fetcher = fetch, timeoutMs = 
 }
 
 /** 并集合并多个来源（播放解析用：按歌名+歌手精确匹配，避免同名错配） */
-export async function searchAll(query: string, fetcher = fetch): Promise<Track[]> {
-  const results = await Promise.all(searchProviders(query).map(provider => runProvider(provider, fetcher)));
+export async function searchAll(query: string, fetcher = fetch, timeoutMs = 3500): Promise<Track[]> {
+  const results = await Promise.all(searchProviders(query).map(provider => runProvider(provider, fetcher, timeoutMs)));
   const merged = new Map<string, Track>();
   for (const result of results) {
     for (const track of result.tracks) {

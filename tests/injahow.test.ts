@@ -15,6 +15,9 @@ const emptyFetcher = (async () => new Response('<html><head></head><body></body>
   headers: { 'content-type': 'text/html' },
 })) as unknown as typeof fetch;
 
+/** 302 但没有 Location：上游异常形态 */
+const noLocationFetcher = (async () => new Response(null, { status: 302 })) as unknown as typeof fetch;
+
 /** 200 + 正文里带链接：部分情况下 meting 直接把链接写在正文里 */
 const bodyLinkFetcher = (async () => new Response('<a href="https://m702.music.126.net/20261230/other.mp3">播放</a>', {
   status: 200,
@@ -39,36 +42,55 @@ describe('injahow 取链地址', () => {
 describe('injahow 取链', () => {
   it('302 重定向时取出 CDN 直链', async () => {
     const result = await resolveInjahowUrl({ id: '190072', fetcher: redirectFetcher });
-    expect(result?.url).toBe('https://m801.music.126.net/20261230/song.mp3');
-    expect(typeof result?.elapsedMs).toBe('number');
+    expect(result.status).toBe('ok');
+    expect(result.status === 'ok' && result.url).toBe('https://m801.music.126.net/20261230/song.mp3');
+    expect(typeof result.elapsedMs).toBe('number');
   });
 
-  it('没有可用链接时返回 null', async () => {
-    expect(await resolveInjahowUrl({ id: '190072', fetcher: emptyFetcher })).toBeNull();
+  it('没有可用链接时归类为 empty（不重试）', async () => {
+    const result = await resolveInjahowUrl({ id: '190072', fetcher: emptyFetcher });
+    expect(result.status).toBe('empty');
+    expect(result.status === 'empty' && result.failure).toBe('empty');
+  });
+
+  it('302 没有 Location 时归类为 no_location', async () => {
+    const result = await resolveInjahowUrl({ id: '190072', fetcher: noLocationFetcher });
+    expect(result.status).toBe('no_location');
   });
 
   it('正文里带链接时也能取出', async () => {
     const result = await resolveInjahowUrl({ id: '190072', fetcher: bodyLinkFetcher });
-    expect(result?.url).toBe('https://m702.music.126.net/20261230/other.mp3');
+    expect(result.status === 'ok' && result.url).toBe('https://m702.music.126.net/20261230/other.mp3');
   });
 
-  it('请求超时后返回 null', async () => {
+  it('请求超时后归类为 request_timeout', async () => {
     const startedAt = Date.now();
     const result = await resolveInjahowUrl({ id: '190072', fetcher: hangFetcher, timeoutMs: 60 });
-    expect(result).toBeNull();
+    expect(result.status).toBe('timeout');
+    expect(result.status === 'timeout' && result.failure).toBe('request_timeout');
     expect(Date.now() - startedAt).toBeLessThan(1000);
   });
 
-  it('外部取消后返回 null', async () => {
+  it('外部取消后归类为 cancelled', async () => {
     const controller = new AbortController();
     setTimeout(() => controller.abort(), 30);
     const result = await resolveInjahowUrl({ id: '190072', fetcher: hangFetcher, signal: controller.signal, timeoutMs: 2000 });
-    expect(result).toBeNull();
+    expect(result.status).toBe('cancelled');
   });
 
-  it('上游异常时返回 null（交给上层换来源）', async () => {
+  it('上游异常时归类为 request_error（交给上层换来源）', async () => {
     const broken = (async () => { throw new Error('network down'); }) as unknown as typeof fetch;
-    expect(await resolveInjahowUrl({ id: '190072', fetcher: broken })).toBeNull();
+    const result = await resolveInjahowUrl({ id: '190072', fetcher: broken });
+    expect(result.status).toBe('error');
+    expect(result.status === 'error' && result.failure).toBe('request_error');
+  });
+
+  it('上游 5xx 归类为 http_error 并带上状态码', async () => {
+    const failing = (async () => new Response('boom', { status: 503 })) as unknown as typeof fetch;
+    const result = await resolveInjahowUrl({ id: '190072', fetcher: failing });
+    expect(result.status).toBe('error');
+    expect(result.status === 'error' && result.failure).toBe('http_error');
+    expect(result.status === 'error' && result.httpStatus).toBe(503);
   });
 });
 

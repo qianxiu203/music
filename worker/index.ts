@@ -33,6 +33,7 @@ const audioProvider = (url: URL, env: Env) => url.searchParams.get('provider') =
 /**
  * 本次取链的总预算上限（毫秒）：前端重试时会传更小的预算，让失败快速结束而不是长时间死等。
  * 与归因接口必须取同一个值，否则两个接口的取链键不同、不会共用同一次上游取链。
+ * budget 只是不可信的上限输入：服务端硬上限始终是 CHAIN_BUDGET_MS，客户端不能把 Worker 的预算撑大。
  */
 const audioBudget = (url: URL) => {
   const raw = Number(url.searchParams.get('budget'));
@@ -40,8 +41,20 @@ const audioBudget = (url: URL) => {
   return Math.max(2000, Math.min(CHAIN_BUDGET_MS, Math.round(raw)));
 };
 
+/** 播放解析时的在线搜索预算（毫秒）：解析只做必要匹配，不让点击等在搜索上 */
+const RESOLVE_SEARCH_MS = 2500;
+
 /** 重试标记：前端重试时换一个 t，服务端按新标记重新取链而不是复用旧链 */
 const audioNonce = (url: URL) => url.searchParams.get('t') ?? '';
+
+/**
+ * 取链的结构化日志：只放行 [chain] 前缀的行（命中来源、各腿耗时、失败分类），
+ * 不记录直链；落雪垫片自己的日志保持原样，不在这里重复输出。
+ */
+const chainLog = (message: string, ...rest: unknown[]) => {
+  if (!message.startsWith('[chain]')) return;
+  console.log(message, ...rest);
+};
 
 async function runChunked(db: D1Database, statements: D1PreparedStatement[]) {
   let changes = 0;
@@ -120,7 +133,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     if (externalEnabled(env)) {
       // 歌曲自带酷我/网易编号时直接用编号取链，省掉一次搜索
       const direct = (track.source === 'kuwo' || track.source === 'netease') && /^[0-9A-Za-z]{1,40}$/.test(track.id);
-      if (!direct) onlineResults = await searchAll((track.title + ' ' + track.artist).trim()).catch(() => [] as Track[]);
+      if (!direct) onlineResults = await searchAll((track.title + ' ' + track.artist).trim(), fetch, RESOLVE_SEARCH_MS).catch(() => [] as Track[]);
     }
     const result = await resolvePlayback(env, track, onlineResults);
     return result ? json(result) : error('没有可播放的音频来源：本地曲库没有这首歌，在线来源也未匹配到', 404);
@@ -132,11 +145,14 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     if (kind !== 'kuwo' && kind !== 'netease' && kind !== 'qq') return error('音频地址无效', 404);
     const id = (url.searchParams.get('id') ?? '').replace(/[^0-9A-Za-z]/g, '');
     if (!id) return error('缺少歌曲编号', 400);
+    const budget = audioBudget(url);
     const attribution = await audioAttribution({
       kind, id, br: audioQuality(url), title: url.searchParams.get('title') ?? '', artist: url.searchParams.get('artist') ?? '',
       range: null, useLx: audioProvider(url, env) !== 'direct', useInjahow: injahowEnabled(env),
-      nonce: audioNonce(url), budgetMs: audioBudget(url),
+      nonce: audioNonce(url), budgetMs: budget, log: chainLog,
     });
+    // 日志里记录实际生效的预算（客户端传的是不可信上限）
+    console.log('[audio] attribution', JSON.stringify({ id, br: audioQuality(url), budget: budget ?? CHAIN_BUDGET_MS, upstream: attribution.upstream, failure: attribution.failure ?? '' }));
     return json(attribution);
   }
   if (route === 'GET /api/audio') {
@@ -147,12 +163,16 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
       if (!externalEnabled(env)) return error('未启用在线播放，请在部署配置中设置 ALLOW_EXTERNAL_AUDIO', 403);
       const id = (url.searchParams.get('id') ?? '').replace(/[^0-9A-Za-z]/g, '');
       if (!id) return error('缺少歌曲编号', 400);
+      const budget = audioBudget(url);
       const streamed = await streamOnlineAudio({
         kind, id, br: audioQuality(url), title: url.searchParams.get('title') ?? '', artist: url.searchParams.get('artist') ?? '',
         range, useLx: audioProvider(url, env) !== 'direct', useInjahow: injahowEnabled(env),
-        nonce: audioNonce(url), budgetMs: audioBudget(url),
+        nonce: audioNonce(url), budgetMs: budget, log: chainLog,
       });
-      return streamed ?? error('在线来源暂时没有返回音频，请稍后重试', 502);
+      if (streamed.ok) return streamed.response;
+      // 失败分类透传给前端：页面据此给一句短原因，而不是统一的"播放失败"
+      console.log('[audio] stream failed', JSON.stringify({ id, budget: budget ?? CHAIN_BUDGET_MS, failure: streamed.failure, detail: streamed.detail.slice(0, 200) }));
+      return json({ error: '在线来源暂时没有返回音频，请稍后重试', failure: streamed.failure, detail: streamed.detail.slice(0, 240) }, 502);
     }
     return error('音频地址无效', 404);
   }

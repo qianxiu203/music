@@ -1,15 +1,28 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   CHAIN_BUDGET_MS,
+  FAILURE_COOLDOWN_MS,
+  INJAHOW_ATTEMPTS,
+  INJAHOW_BUDGET_MS,
   INJAHOW_HEDGE_DELAY_MS,
+  INJAHOW_REQUEST_MS,
+  NEGATIVE_TTL_NO_MATCH_MS,
+  NEGATIVE_TTL_SERVER_ERROR_MS,
+  NEGATIVE_TTL_TRANSIENT_MS,
   PREFER_QUALITY_WINDOW_MS,
+  PROBE_TIMEOUT_MS,
   chainKey,
+  failureKey,
   getOnlineChain,
+  getOnlineChainOutcome,
+  negativeTtlMs,
   resetOnlineChainCache,
   resolveOnlineChain,
+  resolveOnlineChainOutcome,
   type OnlineChainOptions,
 } from '../worker/chain';
 import { audioAttribution, streamOnlineAudio } from '../worker/media';
+import type { InjahowOutcome } from '../worker/injahow';
 import type { LxResolveOptions, LxResolveResult } from '../worker/lx/lx-runtime';
 
 /** 最小可用 MP3：ID3 头 + MPEG 帧 */
@@ -68,6 +81,17 @@ const cdnOnlyFetcher = (async (input: RequestInfo | URL, init?: RequestInit) => 
   return new Response('blocked', { status: 403 });
 }) as unknown as typeof fetch;
 
+/** 慢上游：延迟 delayMs 后才响应，abort 时立刻结束（用于超时分类） */
+const slowFetcher = (delayMs: number) => (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = String(input);
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(resolve, delayMs);
+    init?.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')); }, { once: true });
+  });
+  if (url.startsWith('https://cdn.test/')) return new Response(audioBytes.slice(0, 12), { status: 206, headers: { 'content-type': 'audio/mpeg', 'content-range': 'bytes 0-11/' + audioBytes.length } });
+  return new Response('blocked', { status: 403 });
+}) as unknown as typeof fetch;
+
 /** 构造一个落雪取链替身：按音质返回不同结果，并记录调用顺序与调用时刻 */
 function lxStub(handlers: Record<string, (options: LxResolveOptions) => Promise<LxResolveResult | null>>) {
   const calls: string[] = [];
@@ -88,7 +112,7 @@ function lxStub(handlers: Record<string, (options: LxResolveOptions) => Promise<
 type InjahowInput = { id: string; timeoutMs: number; fetcher: typeof fetch; signal: AbortSignal };
 
 /** 构造一个 injahow 取链替身：记录调用次数与调用时刻 */
-function injahowStub(handler: (options: InjahowInput) => Promise<{ url: string; elapsedMs: number } | null>) {
+function injahowStub(handler: (options: InjahowInput) => Promise<InjahowOutcome>) {
   const calls: number[] = [];
   const startedAt = Date.now();
   const resolve = async (options: InjahowInput) => {
@@ -99,16 +123,19 @@ function injahowStub(handler: (options: InjahowInput) => Promise<{ url: string; 
 }
 
 /** injahow 命中：模拟一次网络往返后给出 CDN 直链 */
-const injahowHit = (url: string) => async (options: InjahowInput) => {
+const injahowHit = (url: string) => async (options: InjahowInput): Promise<InjahowOutcome> => {
   await sleep(30, options.signal);
-  return { url, elapsedMs: 30 };
+  return { status: 'ok', url, elapsedMs: 30 };
 };
 
 /** injahow 一直没有真链：直到被中止才结束（模拟 meting 迟迟不给链接） */
-const injahowSilent = async (options: InjahowInput) => {
+const injahowSilent = async (options: InjahowInput): Promise<InjahowOutcome> => {
   await sleep(10_000, options.signal);
-  return null;
+  return { status: 'cancelled', elapsedMs: 10_000, failure: 'cancelled' };
 };
+
+/** injahow 明确答复没有版权链（200 空正文） */
+const injahowEmpty = async (): Promise<InjahowOutcome> => ({ status: 'empty', elapsedMs: 12, failure: 'empty' });
 
 const hit = (url: string) => (async (options: LxResolveOptions): Promise<LxResolveResult> => ({
   url,
@@ -148,8 +175,8 @@ describe('320k / 128k 并行竞速', () => {
       '128k': hit('https://cdn.test/128.mp3'),
     });
     const chain = await resolveOnlineChain({ ...baseOptions, id: 'race-320-in-window', lxResolve: stub.resolve });
-    expect(chain?.url).toBe('https://cdn.test/320.mp3');
     expect(chain?.quality).toBe('320k');
+    expect(chain?.url).toBe('https://cdn.test/320.mp3');
     expect(chain?.detail).toContain('落雪 320k 命中');
   });
 
@@ -205,20 +232,6 @@ describe('同歌取链去重', () => {
     expect(stub.calls.length).toBeGreaterThan(afterFirst);
   });
 
-  it('取链失败不留在缓存里，下次请求重新取链', async () => {
-    let unavailable = true;
-    const options: OnlineChainOptions = {
-      ...baseOptions,
-      id: 'dedup-fail',
-      fetcher: cdnOnlyFetcher,
-      lxResolve: async (lxOptions) => (unavailable ? null : hit('https://cdn.test/320.mp3')(lxOptions)),
-    };
-    expect(await getOnlineChain(options)).toBeNull();
-    unavailable = false;
-    const retry = await getOnlineChain(options);
-    expect(retry?.url).toBe('https://cdn.test/320.mp3');
-  });
-
   it('缓存键只认歌曲与取链方式，接口参数一致即共用', () => {
     const audio = { kind: 'netease', id: 'key-1', br: '320', useLx: true, title: '黄昏', artist: '周传雄' } as const;
     const attribution = { kind: 'netease', id: 'key-1', br: '320', useLx: true, title: '黄昏', artist: '周传雄' } as const;
@@ -254,7 +267,8 @@ describe('音频接口与归因接口共用同一次取链', () => {
       streamOnlineAudio({ ...options, range: 'bytes=0-11' }),
       audioAttribution({ ...options, range: null }),
     ]);
-    expect(stream?.status).toBe(206);
+    expect(stream.ok).toBe(true);
+    expect(stream.ok && stream.response.status).toBe(206);
     expect(attribution.upstream).toBe('lx');
     expect(attribution.detail).toContain('落雪');
     // 两个接口共用同一次取链：两条音质线路各一次
@@ -290,6 +304,20 @@ describe('取链预算', () => {
     expect(chain).toBeNull();
     expect(elapsed).toBeLessThan(CHAIN_BUDGET_MS + 500);
   }, 20000);
+
+  it('取链预算收紧时更早结束', async () => {
+    const stub = lxStub({
+      '320k': async (options) => { await sleep(10_000, options.signal); return null; },
+      '128k': async (options) => { await sleep(10_000, options.signal); return null; },
+    });
+    const startedAt = Date.now();
+    const chain = await resolveOnlineChain({
+      ...baseOptions, id: 'budget-tight', fetcher: blockedFetcher, lxResolve: stub.resolve, budgetMs: 2200,
+    });
+    const elapsed = Date.now() - startedAt;
+    expect(chain).toBeNull();
+    expect(elapsed).toBeLessThan(3200);
+  }, 15000);
 });
 
 describe('injahow 与落雪双源竞速', () => {
@@ -311,7 +339,7 @@ describe('injahow 与落雪双源竞速', () => {
 
   it('injahow 提前失败时落雪立刻起步，不等满错峰窗', async () => {
     const lx = lxStub({ '320k': hit('https://cdn.test/lx-320.mp3'), '128k': hit('https://cdn.test/lx-128.mp3') });
-    const injahow = injahowStub(async () => null);
+    const injahow = injahowStub(injahowEmpty);
     const startedAt = Date.now();
     const chain = await resolveOnlineChain({
       ...baseOptions, id: 'dual-injahow-early-fail', useInjahow: true,
@@ -355,7 +383,7 @@ describe('injahow 与落雪双源竞速', () => {
 
   it('injahow 与落雪都没有可用直链时降级网易 outer 兜底', async () => {
     const lx = lxStub({ '320k': async () => null, '128k': async () => null });
-    const injahow = injahowStub(async () => null);
+    const injahow = injahowStub(injahowEmpty);
     const chain = await resolveOnlineChain({
       ...baseOptions, id: 'dual-fallback', useInjahow: true,
       lxResolve: lx.resolve, injahowResolve: injahow.resolve,
@@ -386,6 +414,31 @@ describe('injahow 与落雪双源竞速', () => {
     expect(chain?.upstream).toBe('injahow');
     expect(injahow.calls.length).toBe(1);
   });
+
+  it('injahow 单次请求预算 3200ms 能容纳 2.67s 的慢样本', () => {
+    expect(INJAHOW_REQUEST_MS).toBe(3200);
+    expect(INJAHOW_REQUEST_MS).toBeGreaterThan(2670);
+    expect(INJAHOW_BUDGET_MS).toBe(6000);
+    expect(PROBE_TIMEOUT_MS).toBe(2500);
+    expect(CHAIN_BUDGET_MS).toBe(8000);
+  });
+
+  it('injahow 慢样本（2.67s）仍能取到链', async () => {
+    const lx = lxStub({
+      '320k': async (options) => { await sleep(10_000, options.signal); return null; },
+      '128k': async (options) => { await sleep(10_000, options.signal); return null; },
+    });
+    const injahow = injahowStub(async (options) => {
+      await sleep(2670, options.signal);
+      return { status: 'ok', url: 'https://cdn.test/slow.mp3', elapsedMs: 2670 };
+    });
+    const chain = await resolveOnlineChain({
+      ...baseOptions, id: 'inj-slow-2670', useInjahow: true,
+      lxResolve: lx.resolve, injahowResolve: injahow.resolve,
+    });
+    expect(chain?.upstream).toBe('injahow');
+    expect(chain?.url).toBe('https://cdn.test/slow.mp3');
+  }, 15000);
 });
 
 describe('酷我与 QQ 只走落雪', () => {
@@ -431,15 +484,16 @@ describe('取链归因区分来源', () => {
     expect(fromFallback.detail).toContain('兜底');
   });
 
-  it('两条来源都无链时归因报告 none', async () => {
+  it('两条来源都无链时归因报告 none 并带失败分类', async () => {
     const lx = lxStub({ '320k': async () => null, '128k': async () => null });
-    const injahow = injahowStub(async () => null);
+    const injahow = injahowStub(injahowEmpty);
     const attribution = await audioAttribution({
       ...baseOptions, id: 'attr-none', useInjahow: true, fetcher: cdnOnlyFetcher,
       lxResolve: lx.resolve, injahowResolve: injahow.resolve, range: null,
     });
     expect(attribution.upstream).toBe('none');
     expect(attribution.detail).toContain('没有可用直链');
+    expect(attribution.failure).toBeTruthy();
   });
 
   it('音频与归因接口并发时 injahow 只取一次链', async () => {
@@ -453,23 +507,48 @@ describe('取链归因区分来源', () => {
       streamOnlineAudio({ ...options, range: 'bytes=0-11' }),
       audioAttribution({ ...options, range: null }),
     ]);
-    expect(stream?.status).toBe(206);
-    expect(stream?.headers.get('X-Tingyu-Upstream')).toBe('injahow');
+    expect(stream.ok).toBe(true);
+    expect(stream.ok && stream.response.status).toBe(206);
+    expect(stream.ok && stream.response.headers.get('X-Tingyu-Upstream')).toBe('injahow');
     expect(attribution.upstream).toBe('injahow');
     // 两个接口共用同一次取链：injahow 只请求了一次
     expect(injahow.calls.length).toBe(1);
   });
 });
 
-describe('取链重试与失败诊断', () => {
-  it('injahow 第一次没有链接时会再试一次', async () => {
+describe('injahow 重试策略', () => {
+  it('200 空正文表示没有版权链，不重试', async () => {
+    const lx = lxStub({ '320k': async () => null, '128k': async () => null });
+    const injahow = injahowStub(injahowEmpty);
+    await resolveOnlineChain({
+      ...baseOptions, id: 'inj-empty-noretry', useInjahow: true,
+      lxResolve: lx.resolve, injahowResolve: injahow.resolve,
+    });
+    expect(injahow.calls.length).toBe(1);
+  });
+
+  it('网络异常或超时时重试一次，最多两次尝试', async () => {
     const lx = lxStub({ '320k': async () => null, '128k': async () => null });
     let attempts = 0;
-    const injahow = injahowStub(async (options) => {
+    const injahow = injahowStub(async () => {
       attempts += 1;
-      if (attempts === 1) return null; // 第一次没有可用链接
-      await sleep(10, options.signal);
-      return { url: 'https://cdn.test/injahow-retry.mp3', elapsedMs: 10 };
+      return { status: 'timeout', elapsedMs: 10, failure: 'request_timeout' };
+    });
+    await resolveOnlineChain({
+      ...baseOptions, id: 'inj-timeout-retry', useInjahow: true,
+      lxResolve: lx.resolve, injahowResolve: injahow.resolve,
+    });
+    expect(INJAHOW_ATTEMPTS).toBe(2);
+    expect(injahow.calls.length).toBe(2);
+  });
+
+  it('重试后拿到真链时采用真链', async () => {
+    const lx = lxStub({ '320k': async () => null, '128k': async () => null });
+    let attempts = 0;
+    const injahow = injahowStub(async () => {
+      attempts += 1;
+      if (attempts === 1) return { status: 'error', elapsedMs: 10, failure: 'request_error' };
+      return { status: 'ok', url: 'https://cdn.test/injahow-retry.mp3', elapsedMs: 10 };
     });
     const chain = await resolveOnlineChain({
       ...baseOptions, id: 'inj-retry', useInjahow: true,
@@ -480,58 +559,107 @@ describe('取链重试与失败诊断', () => {
     expect(injahow.calls.length).toBe(2);
   });
 
-  it('injahow 的链字节验活失败时会再取一次链', async () => {
-    const lx = lxStub({ '320k': async () => null, '128k': async () => null });
-    let attempts = 0;
-    const injahow = injahowStub(async () => {
-      attempts += 1;
-      // 第一次给出假链（HTML 页面，验活必然失败），第二次给出真链
-      return { url: attempts === 1 ? 'https://html.test/fake.mp3' : 'https://cdn.test/injahow-real.mp3', elapsedMs: 5 };
-    });
-    const chain = await resolveOnlineChain({
-      ...baseOptions, id: 'inj-probe-retry', useInjahow: true,
-      lxResolve: lx.resolve, injahowResolve: injahow.resolve,
-    });
-    expect(chain?.upstream).toBe('injahow');
-    expect(chain?.url).toBe('https://cdn.test/injahow-real.mp3');
-    expect(injahow.calls.length).toBe(2);
-  });
-
-  it('所有线路都无链时归因说明每条线路的失败原因', async () => {
-    const lx = lxStub({ '320k': async () => null, '128k': async () => null });
-    const injahow = injahowStub(async () => null);
-    const attribution = await audioAttribution({
-      ...baseOptions, id: 'attr-reason', useInjahow: true, fetcher: cdnOnlyFetcher,
-      lxResolve: lx.resolve, injahowResolve: injahow.resolve, range: null,
-    });
-    expect(attribution.upstream).toBe('none');
-    expect(attribution.detail).toContain('无可用链接');
-    expect(attribution.detail).toContain('落雪');
-    expect(attribution.detail).toContain('没有可用直链');
-  });
-
-  it('provider=direct 时不起落雪线路（换来源重试走的是另一条路）', async () => {
+  it('字节验活失败不在本线路内重试，直接交给另一条来源', async () => {
     const lx = lxStub({ '320k': hit('https://cdn.test/lx-320.mp3'), '128k': hit('https://cdn.test/lx-128.mp3') });
-    const injahow = injahowStub(async () => null);
-    const chain = await resolveOnlineChain({
-      ...baseOptions, id: 'direct-no-lx', useInjahow: true, useLx: false,
+    const injahow = injahowStub(injahowHit('https://html.test/fake.mp3'));
+    await resolveOnlineChain({
+      ...baseOptions, id: 'inj-probe-noretry', useInjahow: true,
       lxResolve: lx.resolve, injahowResolve: injahow.resolve,
     });
-    expect(lx.calls.length).toBe(0);
-    expect(chain?.upstream).toBe('outer');
+    expect(injahow.calls.length).toBe(1);
+  });
+});
+
+describe('失败分类与负缓存', () => {
+  it('失败结论带分类，notes 说明每条线路的原因', async () => {
+    const lx = lxStub({ '320k': async () => null, '128k': async () => null });
+    const injahow = injahowStub(injahowEmpty);
+    const outcome = await resolveOnlineChainOutcome({
+      ...baseOptions, id: 'attr-reason', useInjahow: true, fetcher: cdnOnlyFetcher,
+      lxResolve: lx.resolve, injahowResolve: injahow.resolve,
+    });
+    expect(outcome.chain).toBeNull();
+    expect(outcome.failure).toBeTruthy();
+    expect(outcome.notes.join('；')).toContain('落雪');
+    expect(outcome.notes.join('；')).toContain('没有可用直链');
   });
 
-  it('取链预算收紧时更早结束', async () => {
-    const stub = lxStub({
-      '320k': async (options) => { await sleep(10_000, options.signal); return null; },
-      '128k': async (options) => { await sleep(10_000, options.signal); return null; },
+  it('负缓存时长按失败分类区分：明确无链 5s、超时 1.5s、5xx 2s、取消与预算不足不缓存', () => {
+    expect(negativeTtlMs('no_match')).toBe(NEGATIVE_TTL_NO_MATCH_MS);
+    expect(negativeTtlMs('empty')).toBe(NEGATIVE_TTL_NO_MATCH_MS);
+    expect(negativeTtlMs('no_location')).toBe(NEGATIVE_TTL_NO_MATCH_MS);
+    expect(negativeTtlMs('request_timeout')).toBe(NEGATIVE_TTL_TRANSIENT_MS);
+    expect(negativeTtlMs('request_error')).toBe(NEGATIVE_TTL_TRANSIENT_MS);
+    expect(negativeTtlMs('http_error', 503)).toBe(NEGATIVE_TTL_SERVER_ERROR_MS);
+    expect(negativeTtlMs('http_error', 403)).toBe(0);
+    expect(negativeTtlMs('cancelled')).toBe(0);
+    expect(negativeTtlMs('budget_exhausted')).toBe(0);
+    expect(negativeTtlMs('unknown')).toBe(0);
+  });
+
+  it('明确无链的失败会进负缓存，同标记直接快速失败', async () => {
+    const stub = lxStub({ '320k': async () => null, '128k': async () => null });
+    const options: OnlineChainOptions = {
+      ...baseOptions, id: 'negative-1', fetcher: cdnOnlyFetcher, lxResolve: stub.resolve,
+    };
+    const first = await getOnlineChainOutcome(options);
+    expect(first.chain).toBeNull();
+    expect(first.failure).toBeTruthy();
+    const callsAfterFirst = stub.calls.length;
+    // 负缓存命中：不再打上游
+    const second = await getOnlineChainOutcome(options);
+    expect(second.chain).toBeNull();
+    expect(second.notes.join('')).toContain('失败冷却');
+    expect(stub.calls.length).toBe(callsAfterFirst);
+  });
+
+  it('新标记可以绕过负缓存一次，之后同歌进入冷却', async () => {
+    let unavailable = true;
+    const options: OnlineChainOptions = {
+      ...baseOptions, id: 'negative-2', fetcher: cdnOnlyFetcher,
+      lxResolve: async (lxOptions) => (unavailable ? null : hit('https://cdn.test/320.mp3')(lxOptions)),
+    };
+    expect((await getOnlineChainOutcome(options)).chain).toBeNull();
+    unavailable = false;
+    // 新标记绕过负缓存：真的重新取链
+    const retry = await getOnlineChainOutcome({ ...options, nonce: 'a1' });
+    expect(retry.chain?.url).toBe('https://cdn.test/320.mp3');
+    // 成功之后负缓存被清掉
+    expect((await getOnlineChainOutcome({ ...options, nonce: 'a1' })).chain?.url).toBe('https://cdn.test/320.mp3');
+    expect(FAILURE_COOLDOWN_MS).toBe(2000);
+  });
+
+  it('负缓存按（平台, 编号, 音质, 取链方式）维度，不含重试标记', () => {
+    const base = { kind: 'netease', id: 'neg-key', br: '320', useLx: true } as const;
+    expect(failureKey({ ...base, nonce: 'a0' })).toBe(failureKey({ ...base, nonce: 'a1' }));
+    expect(failureKey({ ...base, br: '128' })).not.toBe(failureKey(base));
+    expect(failureKey({ ...base, useLx: false })).not.toBe(failureKey(base));
+    expect(failureKey({ ...base, id: 'other' })).not.toBe(failureKey(base));
+  });
+});
+
+describe('取链结构化日志', () => {
+  it('命中时记录来源与总耗时，不记录直链', async () => {
+    const lines: string[] = [];
+    const lx = lxStub({ '320k': hit('https://cdn.test/320.mp3'), '128k': hit('https://cdn.test/128.mp3') });
+    await resolveOnlineChain({ ...baseOptions, id: 'log-hit', lxResolve: lx.resolve, log: (message, ...rest) => lines.push(message + ' ' + rest.join(' ')) });
+    const hitLine = lines.find(line => line.includes('[chain] hit'));
+    expect(hitLine).toBeTruthy();
+    expect(hitLine).toContain('"upstream":"lx"');
+    expect(hitLine).not.toContain('https://cdn.test');
+  });
+
+  it('失败时记录分类与各腿耗时，不记录直链', async () => {
+    const lines: string[] = [];
+    const lx = lxStub({ '320k': async () => null, '128k': async () => null });
+    await resolveOnlineChain({
+      ...baseOptions, id: 'log-miss', fetcher: cdnOnlyFetcher, lxResolve: lx.resolve,
+      log: (message, ...rest) => lines.push(message + ' ' + rest.join(' ')),
     });
-    const startedAt = Date.now();
-    const chain = await resolveOnlineChain({
-      ...baseOptions, id: 'budget-tight', fetcher: blockedFetcher, lxResolve: stub.resolve, budgetMs: 2200,
-    });
-    const elapsed = Date.now() - startedAt;
-    expect(chain).toBeNull();
-    expect(elapsed).toBeLessThan(3200);
-  }, 15000);
+    const missLine = lines.find(line => line.includes('[chain] miss'));
+    expect(missLine).toBeTruthy();
+    expect(missLine).toContain('"failure"');
+    expect(missLine).toContain('"legs"');
+    expect(missLine).not.toContain('https://');
+  });
 });

@@ -13,7 +13,9 @@
 .player-progress input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:12px;height:12px;border-radius:50%;background:var(--lime);cursor:pointer}
 .player-progress input[type=range]::-moz-range-thumb{width:12px;height:12px;border:0;border-radius:50%;background:var(--lime);cursor:pointer}
 .player-progress .time{font-size:10px;color:#8f9488;font-variant-numeric:tabular-nums;flex:none}
-.player-state{display:flex;justify-content:end;align-items:center;min-width:0}
+.player-state{display:flex;justify-content:end;align-items:center;min-width:0;gap:8px}
+.diag-button{border:1px solid #3d4a30;color:#b9d975;border-radius:12px;padding:5px 10px;font-size:10px;white-space:nowrap}
+.diag-button:hover{border-color:var(--lime);color:var(--lime)}
 .source-badge{font-size:10px;color:#b9d975;border:1px solid #3d4a30;border-radius:12px;padding:5px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .muted-badge{color:#8f9488;border-color:#33372e}
 .heart.liked{color:var(--lime)}

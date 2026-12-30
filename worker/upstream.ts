@@ -3,7 +3,11 @@
  *
  * 取链（落雪竞速、网易/酷我兜底）与出流共用这里的能力，单独成模块是为了让
  * worker/chain.ts（取链竞速与去重）不与 worker/media.ts（出流与播放解析）互相 import。
+ *
+ * 失败分类：出流与验活的失败都带原因（超时 / 网络异常 / HTTP 状态 / 非音频 / Range 不匹配），
+ * 上层据此决定"换来源重取"还是"快速失败"，不再把所有失败都折叠成一个 null。
  */
+import type { FailureKind } from '../src/types';
 
 export const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 export const PROBE_BYTES = 12;
@@ -55,76 +59,180 @@ export interface UpstreamStream {
   contentRange: string | null;
   contentLength: string | null;
   finalUrl: string;
+  /** 上游忽略了 Range（对 Range 请求回了 200）：代理层要如实按 200 返回 */
+  rangeIgnored: boolean;
 }
 
 export interface UpstreamOptions {
   fetcher?: typeof fetch;
   referer?: string;
+  /** 拿到响应头（含重定向）的请求上限 */
   timeoutMs?: number;
+  /** 读首块的上限；缺省与 timeoutMs 相同 */
+  firstChunkTimeoutMs?: number;
 }
+
+/** 出流失败的分类 */
+export type UpstreamFailure =
+  | 'request_timeout'   // 拿响应头超时
+  | 'first_chunk_timeout' // 拿到响应头但首块迟迟不来
+  | 'request_error'     // 网络异常
+  | 'http_status'       // 上游返回非 2xx
+  | 'non_audio'         // 首块不是音频（HTML/JSON 错误页）
+  | 'range_mismatch'    // 206 的 Content-Range 与请求不匹配
+  | 'empty_body';       // 没有正文
+
+/** 出流结果：成功给出流与头信息，失败给出分类 */
+export type UpstreamOpenResult =
+  | { ok: true; stream: UpstreamStream; elapsedMs: number }
+  | { ok: false; failure: UpstreamFailure; httpStatus?: number; elapsedMs: number };
+
+/** 解析 Range 请求头：取起始偏移 */
+export const rangeStart = (range: string | null): number | null => {
+  if (!range) return null;
+  const match = range.match(/^bytes=(\d*)-(\d*)$/);
+  if (!match) return null;
+  if (match[1]) return Number(match[1]);
+  if (match[2]) return null; // bytes=-N：后缀范围，起点由上游决定
+  return null;
+};
+
+/** 校验 206 的 Content-Range 是否与请求的起始偏移一致 */
+const contentRangeMatches = (contentRange: string | null, start: number | null): boolean => {
+  if (!contentRange) return false;
+  const match = contentRange.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/);
+  if (!match) return false;
+  if (start === null) return true;
+  return Number(match[1]) === start;
+};
 
 /**
  * 打开上游音频流：透传 Range，校验开头音频魔数（只看状态码会放行网易 VIP 歌曲返回的 404 页面）。
- * 返回流、状态与头信息，由调用方组装 Response；非音频或请求失败返回 null。
+ * 请求超时与首块超时分开计时；失败返回分类，调用方据此决定重取还是快速失败。
+ * 返回流、状态与头信息，由调用方组装 Response；非音频或请求失败返回失败分类。
  */
-export async function openUpstream(url: string, range: string | null, options: UpstreamOptions = {}) {
+export async function openUpstream(url: string, range: string | null, options: UpstreamOptions = {}): Promise<UpstreamOpenResult> {
+  const startedAt = Date.now();
   const fetcher = boundFetch(options.fetcher ?? fetch);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 9000);
+  const requestTimeoutMs = options.timeoutMs ?? 9000;
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, requestTimeoutMs);
   try {
     const response = await fetcher(url, {
       headers: { 'user-agent': BROWSER_UA, ...(options.referer ? { referer: options.referer } : {}), ...(range ? { range } : {}) },
       redirect: 'follow',
       signal: controller.signal,
     });
-    if (!response.ok || !response.body) return null;
+    if (timedOut) return { ok: false, failure: 'request_timeout', elapsedMs: Date.now() - startedAt };
+    if (!response.ok) return { ok: false, failure: 'http_status', httpStatus: response.status, elapsedMs: Date.now() - startedAt };
+    if (!response.body) return { ok: false, failure: 'empty_body', elapsedMs: Date.now() - startedAt };
     const reader = response.body.getReader();
-    const first = new Uint8Array((await reader.read()).value ?? []);
-    if (!first.length || !isAudio(first.subarray(0, PROBE_BYTES))) { void reader.cancel(); return null; }
+    // 首块单独计时：拿不到首块说明上游卡住，不能一直占着请求
+    const firstChunkTimeoutMs = options.firstChunkTimeoutMs ?? requestTimeoutMs;
+    let chunkTimer: ReturnType<typeof setTimeout> | null = null;
+    const firstRead = new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+      chunkTimer = setTimeout(() => {
+        void reader.cancel().catch(() => undefined);
+        reject(new Error('first chunk timeout'));
+      }, firstChunkTimeoutMs);
+      reader.read().then(resolve, reject);
+    });
+    let first: ReadableStreamReadResult<Uint8Array>;
+    try {
+      first = await firstRead;
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      const failure = message.includes('first chunk timeout') || timedOut ? 'first_chunk_timeout' : 'request_error';
+      return { ok: false, failure, elapsedMs: Date.now() - startedAt };
+    } finally {
+      if (chunkTimer) clearTimeout(chunkTimer);
+    }
+    const bytes = new Uint8Array(first.value ?? []);
+    if (!bytes.length) {
+      await reader.cancel().catch(() => undefined);
+      return { ok: false, failure: 'empty_body', elapsedMs: Date.now() - startedAt };
+    }
+    if (!isAudio(bytes.subarray(0, PROBE_BYTES))) {
+      await reader.cancel().catch(() => undefined);
+      return { ok: false, failure: 'non_audio', elapsedMs: Date.now() - startedAt };
+    }
+    const contentRange = response.headers.get('content-range');
+    const status = response.status;
+    const requestedStart = rangeStart(range);
+    // 206 必须带匹配的 Content-Range：对不上说明上游给的不是我们请求的那一段
+    if (status === 206 && !contentRangeMatches(contentRange, requestedStart)) {
+      await reader.cancel().catch(() => undefined);
+      return { ok: false, failure: 'range_mismatch', httpStatus: status, elapsedMs: Date.now() - startedAt };
+    }
     const body = new ReadableStream<Uint8Array>({
-      start(controller) { controller.enqueue(first); },
+      start(controller) { controller.enqueue(bytes); },
       async pull(controller) {
-        const { done, value } = await reader.read();
-        if (done) controller.close(); else controller.enqueue(value);
+        try {
+          const { done, value } = await reader.read();
+          if (done) controller.close(); else controller.enqueue(value);
+        } catch {
+          controller.close();
+        }
       },
-      cancel() { void reader.cancel(); },
+      cancel() { void reader.cancel().catch(() => undefined); },
     });
     return {
-      body,
-      status: response.status,
-      contentType: response.headers.get('content-type') ?? 'audio/mpeg',
-      contentRange: response.headers.get('content-range'),
-      contentLength: response.headers.get('content-length'),
-      finalUrl: response.url || url,
-    } satisfies UpstreamStream;
+      ok: true,
+      elapsedMs: Date.now() - startedAt,
+      stream: {
+        body,
+        status,
+        contentType: response.headers.get('content-type') ?? 'audio/mpeg',
+        contentRange,
+        contentLength: response.headers.get('content-length'),
+        finalUrl: response.url || url,
+        // 浏览器要了 Range、上游却回了 200：如实按 200 返回，不假装支持分段
+        rangeIgnored: range !== null && status === 200,
+      } satisfies UpstreamStream,
+    };
   } catch {
-    return null;
+    return { ok: false, failure: timedOut ? 'request_timeout' : 'request_error', elapsedMs: Date.now() - startedAt };
   } finally {
     clearTimeout(timer);
   }
 }
 
+/** 验活结果：成功或带分类的失败 */
+export type ProbeResult = { ok: true; status: number; rangeHonored: boolean } | { ok: false; failure: FailureKind };
+
 /**
  * 探活：取开头 12 字节校验音频魔数（MP3/ID3、M4A、FLAC、OGG、WAV）。
  * 非音频（HTML 假链、VIP 404 页、空响应）一律判定失败，调用方立即降级到下一条线路。
+ * 失败带分类：超时 / 非音频 / 状态异常，调用方据此归因与统计。
  */
-export async function probeAudio(url: string, options: UpstreamOptions = {}): Promise<boolean> {
+export async function probeAudio(url: string, options: UpstreamOptions = {}): Promise<ProbeResult> {
   const fetcher = boundFetch(options.fetcher ?? fetch);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 7000);
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, options.timeoutMs ?? 7000);
   try {
     const response = await fetcher(url, {
       headers: { 'user-agent': BROWSER_UA, ...(options.referer ? { referer: options.referer } : {}), range: 'bytes=0-11' },
       redirect: 'follow',
       signal: controller.signal,
     });
-    if (!response.ok || !response.body) return false;
+    if (timedOut) return { ok: false, failure: 'probe_timeout' };
+    if (!response.ok || !response.body) return { ok: false, failure: 'probe_status' };
     const reader = response.body.getReader();
-    const first = new Uint8Array((await reader.read()).value ?? []);
-    await reader.cancel();
-    return first.length >= 4 && isAudio(first.subarray(0, PROBE_BYTES));
+    let first: ReadableStreamReadResult<Uint8Array>;
+    try {
+      first = await reader.read();
+    } catch {
+      return { ok: false, failure: timedOut ? 'probe_timeout' : 'request_error' };
+    }
+    const bytes = new Uint8Array(first.value ?? []);
+    await reader.cancel().catch(() => undefined);
+    if (!bytes.length) return { ok: false, failure: 'probe_non_audio' };
+    if (bytes.length < 4 || !isAudio(bytes.subarray(0, PROBE_BYTES))) return { ok: false, failure: 'probe_non_audio' };
+    return { ok: true, status: response.status, rangeHonored: response.status === 206 };
   } catch {
-    return false;
+    return { ok: false, failure: timedOut ? 'probe_timeout' : 'request_error' };
   } finally {
     clearTimeout(timer);
   }

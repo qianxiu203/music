@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { LyricsResult, PlaybackResult, Track, User } from './types';
-import { sourceLabel, trackKey, upstreamLabel } from './types';
-import { ATTEMPT_WATCHDOGS, TOTAL_ATTEMPT_MS, attemptLadder, attemptQuery, silentWavUrl, type AttemptResult } from './playback';
+import { sourceLabel, trackKey, upstreamLabel, failureLabel } from './types';
+import { TOTAL_ATTEMPT_MS, attemptLadder, attemptQuery, attemptWatchdog, silentWavUrl } from './playback';
+import { createPlayRecorder, hostOf, playRecords, type PlayRecorder } from './telemetry';
 import './style.css';
 
 type Playlist = { id: string; title: string; tracks?: Track[] };
@@ -16,6 +17,28 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return payload as T;
 }
 const post = (body: unknown): RequestInit => ({ method: 'POST', body: JSON.stringify(body) });
+
+/**
+ * 监听音频请求的响应（Resource Timing 可见时）：拿到状态码就记一次首字节。
+ * 媒体请求的条目往往要等请求结束才上报，所以这里只作为补充证据，
+ * 首字节以媒体元素的数据到达事件为准（见 tryPlay）。
+ */
+function observeAudioResponse(url: string, onStatus: (detail: string) => void): () => void {
+  if (typeof PerformanceObserver === 'undefined') return () => undefined;
+  const observer = new PerformanceObserver(list => {
+    for (const entry of list.getEntries()) {
+      if (entry.name !== url) continue;
+      const status = (entry as PerformanceResourceTiming & { responseStatus?: number }).responseStatus;
+      onStatus('status=' + (status ?? 'unknown'));
+    }
+  });
+  try {
+    observer.observe({ type: 'resource', buffered: true });
+  } catch {
+    return () => undefined;
+  }
+  return () => observer.disconnect();
+}
 
 function formatTime(seconds: number) {
   if (!Number.isFinite(seconds)) return '0:00';
@@ -55,6 +78,8 @@ function App() {
   const [upstream, setUpstream] = useState('');
   const [lyrics, setLyrics] = useState<LyricsResult | null>(null);
   const [lyricsOpen, setLyricsOpen] = useState(false);
+  // 播放已经开始后才去查歌词：歌词不阻塞首播
+  const [lyricsArmed, setLyricsArmed] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [progress, setProgress] = useState({ time: 0, duration: 0 });
   const [seek, setSeek] = useState(0);
@@ -72,6 +97,12 @@ function App() {
   const attemptIndex = useRef(-1);
   // 音频元素是否已在用户手势里解锁过（iOS Safari 要求）
   const unlocked = useRef(false);
+  // 当前点击的埋点记录器（诊断摘要用）
+  const recorderRef = useRef<PlayRecorder | null>(null);
+  // 当前点击的诊断 ID：有值时才显示"诊断"按钮
+  const [diagnosticId, setDiagnosticId] = useState('');
+  // 最近一次归因结果：失败时用来给"分类后的短原因"
+  const attributionRef = useRef<{ upstream: string; detail: string; failure?: string } | null>(null);
 
   // toast 自动消失
   const [toastVisible, setToastVisible] = useState(false);
@@ -120,117 +151,249 @@ function App() {
     });
   }, []);
 
+  /** 一次起播尝试的结果：结局 + 脱敏后的失败说明 */
+  type TryResult = { outcome: 'playing' | 'error' | 'timeout' | 'blocked'; detail?: string };
+
   /**
    * 一次起播尝试：等 'playing'（真正开始出声）算成功；
    * 'error'（服务端 502 / 链路失效）与看门狗超时算失败。
+   * 全程埋点：媒体事件、错误码、readyState、networkState、当前源主机名。
+   * settle 是幂等的：error、看门狗与 play() 拒绝只会有一个结论。
    */
-  const tryPlay = useCallback((audio: HTMLAudioElement, url: string, watchdogMs: number) => new Promise<AttemptResult>(resolve => {
+  const tryPlay = useCallback((audio: HTMLAudioElement, url: string, watchdogMs: number, recorder: PlayRecorder, attemptId: string) => new Promise<TryResult>(resolve => {
     let settled = false;
-    const finish = (result: AttemptResult) => {
+    // 首字节只记一次：媒体元素的数据到达（或 Resource Timing 里的状态码）先到先记
+    let firstByteMarked = false;
+    const markFirstByte = (detail: string) => {
+      if (firstByteMarked) return;
+      firstByteMarked = true;
+      recorder.mark('response', detail, attemptId);
+    };
+    const stopObserver = observeAudioResponse(url, markFirstByte);
+    const finish = (result: TryResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      stopObserver();
       audio.removeEventListener('playing', onPlaying);
       audio.removeEventListener('error', onError);
+      audio.removeEventListener('loadedmetadata', onLoadedMetadata);
+      audio.removeEventListener('canplay', onCanPlay);
+      audio.removeEventListener('progress', onData);
       resolve(result);
     };
-    const onPlaying = () => finish('playing');
-    const onError = () => finish('error');
-    const timer = setTimeout(() => finish('timeout'), watchdogMs);
+    const onPlaying = () => { recorder.mark('playing', undefined, attemptId); finish({ outcome: 'playing' }); };
+    // 读到媒体信息说明响应头与开头字节已经到达
+    const onLoadedMetadata = () => { recorder.mark('loadedmetadata', undefined, attemptId); markFirstByte('metadata'); };
+    const onCanPlay = () => recorder.mark('canplay', undefined, attemptId);
+    // 媒体元素开始搬运数据：第一批字节到达
+    const onData = () => markFirstByte('data');
+    const onError = () => {
+      const mediaError = audio.error;
+      const detail = 'code=' + (mediaError?.code ?? 'unknown')
+        + ' readyState=' + audio.readyState
+        + ' networkState=' + audio.networkState
+        + ' host=' + hostOf(audio.currentSrc || url);
+      recorder.mark('error', detail, attemptId);
+      finish({ outcome: 'error', detail });
+    };
+    const timer = setTimeout(() => { recorder.mark('timeout', undefined, attemptId); finish({ outcome: 'timeout' }); }, watchdogMs);
     audio.addEventListener('playing', onPlaying);
     audio.addEventListener('error', onError);
+    audio.addEventListener('loadedmetadata', onLoadedMetadata);
+    audio.addEventListener('canplay', onCanPlay);
+    audio.addEventListener('progress', onData);
     audio.src = url;
     audio.load();
     void audio.play().catch(error => {
       // 换源时旧的 play() 会被 AbortError 打断；只有 NotAllowedError 才是真的被浏览器拦下
-      if ((error as { name?: string } | undefined)?.name === 'NotAllowedError') finish('blocked');
+      const name = (error as { name?: string } | undefined)?.name;
+      if (name === 'NotAllowedError') { recorder.mark('error', 'NotAllowedError', attemptId); finish({ outcome: 'blocked' }); }
     });
   }), []);
 
+  /** 等进度真的往前走：currentTime 首次超过 0.5s 才算"有效播放" */
+  const waitForProgress = useCallback((audio: HTMLAudioElement, timeoutMs: number, recorder: PlayRecorder, attemptId: string) => new Promise<boolean>(resolve => {
+    let done = false;
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      audio.removeEventListener('timeupdate', onTimeUpdate);
+      audio.removeEventListener('error', onError);
+      resolve(ok);
+    };
+    const onTimeUpdate = () => {
+      if (audio.currentTime > 0.5) {
+        recorder.mark('progress', 'currentTime=' + audio.currentTime.toFixed(2), attemptId);
+        finish(true);
+      }
+    };
+    const onError = () => finish(false);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    audio.addEventListener('timeupdate', onTimeUpdate);
+    audio.addEventListener('error', onError);
+    onTimeUpdate();
+  }), []);
+
   /**
-   * 逐档尝试播放：失败就换新链 → 换音质 → 换来源。
-   * 上游抽一次风（实测命中率约 5/6）时自动重试，不再一次失败就放弃。
+   * 逐档尝试播放：最多两轮整链（首档原音质原来源，第二档 128k + 直链源），
+   * 单次点击总等待不超过 14s。归因每次点击只发一次，不阻塞首播。
    */
-  const runAttempts = useCallback(async (token: number, source: PlaySource) => {
+  const runAttempts = useCallback(async (token: number, source: PlaySource, recorder: PlayRecorder) => {
     const audio = audioRef.current;
     if (!audio) return;
     const base = new URL(source.url, window.location.origin).href;
     const plans = attemptLadder(base);
-    const deadline = Date.now() + TOTAL_ATTEMPT_MS;
-    let reason = '';
+    // 单次点击的总时限从点击那一刻起算：解析歌曲也要算在里面
+    const deadline = recorder.record().startedAt + TOTAL_ATTEMPT_MS;
     for (let index = 0; index < plans.length; index += 1) {
-      if (token !== playToken.current) return;
+      if (token !== playToken.current) { recorder.mark('cancelled', '已换歌'); return; }
       const remain = deadline - Date.now();
       if (remain <= 0) break;
       const plan = plans[index];
       const query = attemptQuery(base, plan);
       const audioUrl = new URL('/api/audio?' + query, window.location.origin).href;
+      const attemptId = recorder.beginAttempt(index, plan.label, plan.br + 'k/' + plan.provider);
       attemptIndex.current = index;
       setStatus(index === 0
         ? '已找到播放地址，正在加载音频…'
-        : '正在重试（' + index + '/' + (plans.length - 1) + '·' + plan.label + '）…');
+        : '正在换音质重试（' + plan.br + 'k·' + (plan.provider === 'direct' ? '直链源' : '落雪') + '）…');
       streamActive.current = true;
       activeSrc.current = audioUrl;
-      // 取链归因：与音频请求共用同一次服务端取链（同样的 t 与 budget），说明命中的是哪条链路
-      void api<{ upstream: string; detail: string }>('/api/audio/attribution?' + query)
-        .then(value => {
-          if (token !== playToken.current || attemptIndex.current !== index) return;
-          setUpstream(value.upstream);
-          if (value.upstream === 'none') reason = value.detail;
-        })
-        .catch(() => undefined);
-      const watchdog = Math.min(ATTEMPT_WATCHDOGS[index] ?? 8000, Math.max(1000, deadline - Date.now()));
-      const result = await tryPlay(audio, audioUrl, watchdog);
-      if (token !== playToken.current) return;
+      recorder.mark('audio_request_start', 'host=' + hostOf(audioUrl), attemptId);
+      // 音频请求已经开始：这时才去查歌词，歌词不阻塞首播
+      if (index === 0) setLyricsArmed(true);
+      // 归因：每次点击只发一次，与音频请求共用同一次服务端取链（同样的 t 与 budget）；
+      // 只更新当前档位的 UI，较晚到的结果不改写后续档位
+      if (index === 0 && source.kind !== 'library') {
+        recorder.mark('attribution', undefined, attemptId);
+        void api<{ upstream: string; detail: string; failure?: string }>('/api/audio/attribution?' + query)
+          .then(value => {
+            if (token !== playToken.current) return;
+            attributionRef.current = value;
+            recorder.mark('attribution', 'upstream=' + value.upstream + (value.failure ? ' failure=' + value.failure : ''), attemptId);
+            // 归因晚到：给最终失败补上分类后的短原因（来源标签仍不改写后续档位）
+            if (value.failure && recorder.record().result === 'failure') {
+              setStatus('这条链路暂时没有可用直链（' + failureLabel(value.failure) + '）。请稍后重试或换一首 · 诊断 ' + recorder.diagnosticId);
+            }
+            if (attemptIndex.current !== index) return; // 已经换档：不改写当前 UI
+            setUpstream(value.upstream);
+          })
+          .catch(() => undefined);
+      } else if (index === 0) {
+        // 本地曲库不走归因接口，来源直接标成曲库
+        setUpstream('library');
+      }
+      const watchdog = attemptWatchdog(index, deadline);
+      const result = await tryPlay(audio, audioUrl, watchdog, recorder, attemptId);
+      if (token !== playToken.current) { recorder.mark('cancelled', '已换歌', attemptId); return; }
       streamActive.current = false;
-      if (result === 'playing') {
+      if (result.outcome === 'playing') {
+        recorder.endAttempt(attemptId, 'playing');
         setPlaying(true);
         setStatus('播放中 · ' + sourceLabel(source.kind as 'library') + '（' + source.matchType + '）');
+        // 出声之后确认进度：3 秒内没有前进就只做一次恢复，不再并发开另一档整链
+        if (await waitForProgress(audio, 3000, recorder, attemptId)) {
+          recorder.finish('success');
+          return;
+        }
+        recorder.mark('recovery', '进度 3s 未前进，重载当前音源', attemptId);
+        audio.load();
+        let recovered = false;
+        try { await audio.play(); recovered = await waitForProgress(audio, 3000, recorder, attemptId); } catch { recovered = false; }
+        if (recovered) { recorder.finish('success'); return; }
+        recorder.finish('failure', 'no_progress');
+        setPlaying(false);
+        setStatus('播放没有推进，请稍后重试或换一首 · 诊断 ' + recorder.diagnosticId);
         return;
       }
-      if (result === 'blocked') {
+      if (result.outcome === 'blocked') {
+        recorder.endAttempt(attemptId, 'blocked');
+        recorder.finish('failure', 'blocked');
         setStatus('浏览器拦截了自动播放，请点右下角的播放键');
         return;
       }
+      recorder.endAttempt(attemptId, result.outcome === 'timeout' ? 'timeout' : 'error', result.detail);
       activeSrc.current = '';
       audio.pause();
     }
+    // 两档都失败：给出分类后的短原因与诊断 ID
+    const failure = attributionRef.current?.failure;
+    recorder.finish('failure', failure ?? 'no_chain');
     setPlaying(false);
-    setStatus('这条链路暂时没有可用直链' + (reason ? '：' + reason : '') + '。请稍后重试或换一首');
-  }, [tryPlay]);
+    setStatus('这条链路暂时没有可用直链'
+      + (failure ? '（' + failureLabel(failure) + '）' : '')
+      + '。请稍后重试或换一首 · 诊断 ' + recorder.diagnosticId);
+  }, [tryPlay, waitForProgress]);
 
   const play = useCallback(async (track: Track) => {
     const token = ++playToken.current;
+    const recorder = createPlayRecorder(track.title + ' - ' + (track.artist || '未知歌手'));
+    recorderRef.current = recorder;
+    setDiagnosticId(recorder.diagnosticId);
+    attributionRef.current = null;
+    recorder.mark('click', track.source);
     setCurrent(track);
     setLyrics(null);
     setLyricsOpen(false);
+    setLyricsArmed(false);
     stopAudio();
     // 解锁必须发生在用户手势的同一个任务里
     const unlock = unlockAudio();
-    setStatus('正在寻找可播放的来源…');
+    setStatus('正在连接…');
     try {
+      recorder.mark('resolve_start');
       const found = await api<PlaybackResult>('/api/playback/resolve', post({ track }));
-      if (token !== playToken.current) return; // 已切换到别的歌，丢弃旧结果
+      if (token !== playToken.current) { recorder.mark('cancelled', '已换歌'); return; } // 已切换到别的歌，丢弃旧结果
+      recorder.mark('resolve_end', found.kind + '/' + found.matchType);
       setPlaySource(found);
       await unlock;
-      if (token !== playToken.current) return;
-      await runAttempts(token, found);
+      if (token !== playToken.current) { recorder.mark('cancelled', '已换歌'); return; }
+      await runAttempts(token, found, recorder);
     } catch (error) {
       if (token !== playToken.current) return;
+      const message = error instanceof Error ? error.message : '这首歌暂时无法播放';
+      recorder.finish('failure', 'resolve');
       setPlaySource(null);
-      setStatus(error instanceof Error ? error.message : '这首歌暂时无法播放');
+      setStatus(message + ' · 诊断 ' + recorder.diagnosticId);
     }
   }, [runAttempts, unlockAudio]);
 
-  // 歌词加载：等播放来源确定后再查（避免与解析请求并发打上游），不阻塞播放
+  // 歌词加载：等播放已经开始后再查，独立超时与独立失败，不阻塞也不影响起播
   useEffect(() => {
-    if (!current || !playSource) { return; }
+    if (!current || !playSource || !lyricsArmed) { return; }
     const token = playToken.current;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
     const params = encodeURIComponent(current.title + '|' + current.artist);
-    api<LyricsResult>('/api/lyrics?q=' + params).then(value => {
+    api<LyricsResult>('/api/lyrics?q=' + params, { signal: controller.signal }).then(value => {
       if (token === playToken.current) setLyrics(value);
-    }).catch(() => undefined);
-  }, [current, playSource]);
+    }).catch(() => undefined).finally(() => clearTimeout(timer));
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [current, playSource, lyricsArmed]);
+
+  /** 复制本次播放的诊断摘要：摘要里只有主机名与阶段耗时，没有直链与查询参数 */
+  const copyDiagnostic = useCallback(async () => {
+    const recorder = recorderRef.current;
+    if (!recorder) return;
+    const summary = recorder.summary();
+    console.info('[听屿] 播放诊断\n' + summary);
+    try {
+      await navigator.clipboard.writeText(summary);
+      setStatus('诊断摘要已复制（' + recorder.diagnosticId + '）');
+    } catch {
+      setStatus('诊断 ID ' + recorder.diagnosticId + '（摘要已输出到浏览器控制台）');
+    }
+  }, []);
+
+  /** 浏览器控制台可读最近几次点击的埋点记录 */
+  useEffect(() => {
+    (window as unknown as { __tingyuDiagnostics?: unknown }).__tingyuDiagnostics = {
+      records: playRecords,
+      summary: () => recorderRef.current?.summary() ?? '',
+    };
+  }, []);
 
   const step = (offset: number) => {
     const rows = section === 'favorites' ? favorites : section === 'playlists' && selected ? selected.tracks ?? [] : results;
@@ -427,7 +590,10 @@ function App() {
         {lyrics && <button className="lyrics-button" onClick={() => setLyricsOpen(true)}>歌词</button>}
       </div>
       <div className="player-state">
-        {playSource ? <span className="source-badge">{sourceLabel(playSource.kind as 'library')} · {playSource.matchType}{upstream ? ' · ' + upstreamLabel(upstream) : ''}</span> : current ? <span className="source-badge muted-badge">未找到可播放来源</span> : <span className="source-badge muted-badge">待播放</span>}
+        {playSource
+          ? <span className="source-badge">{sourceLabel(playSource.kind as 'library')} · {playSource.matchType}{upstream ? ' · ' + upstreamLabel(upstream) : (playSource.kind === 'library' ? '' : ' · 来源识别中…')}</span>
+          : current ? <span className="source-badge muted-badge">未找到可播放来源</span> : <span className="source-badge muted-badge">待播放</span>}
+        {diagnosticId && <button className="text-button diag-button" onClick={() => void copyDiagnostic()} title="复制本次播放的诊断摘要">诊断</button>}
       </div>
       <audio ref={audioRef} preload="none"
         onTimeUpdate={() => setProgress(previous => ({ ...previous, time: audioRef.current?.currentTime ?? 0 }))}
