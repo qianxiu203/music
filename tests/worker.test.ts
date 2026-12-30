@@ -71,6 +71,14 @@ async function outbound(request: Request): Promise<Response> {
   const url = new URL(request.url);
   if (url.host === 'c.y.qq.com') return new Response(qqPlaylistJson, { headers: { 'content-type': 'application/json' } });
   if (url.host === 'search.kuwo.cn') return new Response(kuwoSearchRaw, { headers: { 'content-type': 'text/plain' } });
+  if (url.host === 'api.injahow.cn') {
+    // 555xxx 编号模拟 meting 有可用链接（302 + Location）；其余编号模拟版权限制（200 空响应）
+    const id = url.searchParams.get('id') ?? '';
+    if (id.startsWith('555')) {
+      return new Response(null, { status: 302, headers: { location: 'https://cdn.mock.test/injahow.mp3' } });
+    }
+    return new Response('<html><head></head><body></body></html>', { status: 200, headers: { 'content-type': 'text/html' } });
+  }
   if (url.host === 'music.163.com' && url.pathname === '/api/song/lyric') return Response.json({ code: 200, lrc: { lyric: '[00:02.00]网易歌词行' } });
   if (url.host === 'music.163.com' && url.pathname.startsWith('/song/media/outer/url')) {
     const range = request.headers.get('range');
@@ -299,6 +307,19 @@ describe('搜索与播放', () => {
     const attribution = await json(await call('/api/audio/attribution?kind=netease&id=186016&br=320&provider=lx', undefined, adminCookie)) as { upstream: string; detail: string };
     expect(attribution.upstream).toBe('lx');
     expect(attribution.detail).toContain('落雪');
+  });
+  it('injahow 先出真链时代理报告 injahow 来源', async () => {
+    const stream = await call('/api/audio?kind=netease&id=555000&br=320&provider=lx', { headers: { range: 'bytes=0-11' } }, adminCookie);
+    expect(stream.status).toBe(206);
+    expect(stream.headers.get('x-tingyu-upstream')).toBe('injahow');
+    expect(stream.headers.get('x-tingyu-detail')).toContain('injahow hit');
+    const bytes = new Uint8Array(await stream.arrayBuffer());
+    expect(bytes[0]).toBe(0x49); // ID3 头
+  });
+  it('injahow 归因接口报告 injahow 来源', async () => {
+    const attribution = await json(await call('/api/audio/attribution?kind=netease&id=555001&br=320&provider=lx', undefined, adminCookie)) as { upstream: string; detail: string };
+    expect(attribution.upstream).toBe('injahow');
+    expect(attribution.detail).toContain('injahow');
   });
   it('320k 无链时并行降级 128k，先拿到链就先出流', async () => {
     const startedAt = Date.now();

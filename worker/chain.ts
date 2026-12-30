@@ -1,31 +1,40 @@
 /**
- * 在线取链：320k / 128k 并行竞速 + 同歌去重 + 统一预算。
+ * 在线取链：双源竞速（injahow 优先 + 落雪错峰） + 同歌去重 + 统一预算。
  *
  * 取链链路（一次 resolveOnlineChain）：
- *   1) 落雪两条线路同时开跑（请求音质 + 备选音质），谁先拿到"字节验活通过"的链就用谁；
- *      请求音质在 800ms 优先窗内到链时优先采用（320k 优先窗）。
- *   2) 两条落雪线路都无链时，按剩余预算降级网易 outer / 酷我直链。
- *   3) 整条链路受 CHAIN_BUDGET_MS 约束，超时即返回失败，不再拖长首播等待。
+ *   1) 网易平台走双源竞速：injahow meting 先发，优先窗（INJAHOW_HEDGE_DELAY_MS）内没出
+ *      真链就起落雪（pdone）双音质线路；两条来源并行，谁先拿到"字节验活通过"的链就用谁。
+ *      injahow 提前失败（无可用链接 / 超时）时立刻起落雪，不让 injahow 拖住 pdone。
+ *   2) 酷我 / QQ 平台只走落雪双音质线路（injahow 只接网易）。
+ *   3) 落雪与 injahow 都无链时，按剩余预算降级网易 outer / 酷我直链。
+ *   4) 整条链路受 CHAIN_BUDGET_MS 约束，超时即返回失败，不再拖长首播等待。
  *
  * 去重：音频接口（/api/audio）与归因接口（/api/audio/attribution）对同一首歌
  * 共用同一个 in-flight Promise（chainCache），同一时刻只发一次上游取链请求。
  */
 
 import { matchSearch, searchNetease } from './catalog';
+import { resolveInjahowUrl } from './injahow';
 import { lxPlatform, lxQuality, resolveLxUrl, type LxResolveOptions, type LxResolveResult } from './lx/lx-runtime';
 import { boundFetch, probeAudio, refererFor, upstreamUrl } from './upstream';
 import type { Track } from '../src/types';
 
-/** 整条取链的总预算（毫秒）：首播取链 p95 目标 < 4s，取链本身不超过 3.8s */
-export const CHAIN_BUDGET_MS = 3800;
+/** 整条取链的总预算（毫秒）：含 injahow 错峰等待与字节验活 */
+export const CHAIN_BUDGET_MS = 4400;
 /** 单条音质线路（320k / 128k）的落雪预算：两条线路并行，各自带这条上限 */
 export const LX_LEG_BUDGET_MS = 3400;
 /** 单个上游后端请求上限（落雪垫片按此钳制脚本自带的 timeout） */
 export const BACKEND_TIMEOUT_MS = 2200;
 /** 音质优先窗（毫秒）：窗口内请求音质到链就用请求音质，否则备选音质先行 */
 export const PREFER_QUALITY_WINDOW_MS = 800;
+/** injahow 错峰窗（毫秒）：这段时间 injahow 独占先发，没出真链才起落雪 */
+export const INJAHOW_HEDGE_DELAY_MS = 600;
+/** injahow 取链请求预算（毫秒）：meting 接口自身超时 */
+export const INJAHOW_BUDGET_MS = 2000;
 /** 字节验活超时（毫秒） */
 export const PROBE_TIMEOUT_MS = 1200;
+/** 线路预算里预留给字节验活的时间（毫秒）：保证验活有机会跑 */
+export const MIN_PROBE_RESERVE_MS = 500;
 /** 兜底链路（网易 outer / 酷我直链）开始前所需的最小剩余预算 */
 export const FALLBACK_MIN_REMAIN_MS = 700;
 /** 兜底时按歌名+歌手找网易编号的搜索预算 */
@@ -48,7 +57,7 @@ const LX_SCHEDULER_CONFIG = {
 /** 单条落雪线路至少要有的预算，否则直接判失败 */
 const MIN_LEG_BUDGET_MS = 400;
 
-export type UpstreamKind = 'lx' | 'outer' | 'kuwo' | 'netease';
+export type UpstreamKind = 'injahow' | 'lx' | 'outer' | 'kuwo' | 'netease';
 
 /** 取链结果：上游直链 + 来源归因 + 过程说明（detail 为中文说明，detailEn 为 ASCII 版，用于 HTTP 头） */
 export type OnlineChain = {
@@ -73,12 +82,16 @@ export interface OnlineChainOptions {
   artist?: string;
   /** 是否启用落雪取链 */
   useLx: boolean;
+  /** 是否启用 injahow 取链（只对网易平台生效） */
+  useInjahow?: boolean;
   /** 出站请求实现（测试可注入） */
   fetcher?: typeof fetch;
   /** 日志通道 */
   log?: (message: string, ...rest: unknown[]) => void;
   /** 落雪取链实现（测试可注入，默认走真实落雪源） */
   lxResolve?: (options: LxResolveOptions) => Promise<LxResolveResult | null>;
+  /** injahow 取链实现（测试可注入，默认走真实 injahow meting） */
+  injahowResolve?: (options: { id: string; timeoutMs: number; fetcher: typeof fetch; signal: AbortSignal }) => Promise<{ url: string; elapsedMs: number } | null>;
 }
 
 type LegQuality = '320k' | '128k';
@@ -86,8 +99,11 @@ type LegQuality = '320k' | '128k';
 /** 取链草稿：过程说明由 finalize 统一拼装 */
 type ChainDraft = { url: string; upstream: UpstreamKind; note: string; noteEn: string; quality?: string };
 
+/** 单条取链来源的结果（落雪线路 / injahow 线路通用） */
+type SourceOutcome = { draft: ChainDraft | null; elapsedMs: number; reason: string };
+
 /** 单条落雪线路的结果 */
-type LegOutcome = { quality: LegQuality; draft: ChainDraft | null; elapsedMs: number; reason: string };
+type LegOutcome = SourceOutcome & { quality: LegQuality };
 
 /**
  * 取链缓存：同一首歌同一时刻只取一次链。
@@ -97,10 +113,14 @@ type LegOutcome = { quality: LegQuality; draft: ChainDraft | null; elapsedMs: nu
 interface ChainEntry { chain: Promise<OnlineChain | null>; expiresAt: number }
 const chainCache = new Map<string, ChainEntry>();
 
+/** injahow 只对网易平台生效 */
+export const injahowApplicable = (options: OnlineChainOptions) => options.kind === 'netease' && options.useInjahow !== false;
+
 /** 取链缓存键：同一首歌 + 同一取链方式 + 同一音质偏好 */
 export const chainKey = (options: OnlineChainOptions) => [
   options.kind, options.id, options.title ?? '', options.artist ?? '',
   options.useLx ? 'lx' : 'direct', lxQuality(options.br),
+  injahowApplicable(options) ? 'inj' : '-',
 ].join('|');
 
 /** 取链（共享 in-flight）：命中缓存/在途请求时直接复用同一个 Promise */
@@ -140,6 +160,55 @@ function within<T>(promise: Promise<T>, ms: number): Promise<T | null> {
   });
 }
 
+/** 线路取链预算：留出字节验活的时间，否则链取到了也没机会验活 */
+const legBudget = (deadlineAt: number) => Math.min(LX_LEG_BUDGET_MS, deadlineAt - Date.now() - MIN_PROBE_RESERVE_MS);
+
+/**
+ * injahow 线路：meting 取链 + 字节验活。
+ * 验活不通过视为这条线路无链（调用方继续等落雪那条线路）。
+ */
+async function runInjahowLeg(
+  options: OnlineChainOptions,
+  deadlineAt: number,
+  fetcher: typeof fetch,
+  signal: AbortSignal,
+): Promise<SourceOutcome> {
+  const startedAt = Date.now();
+  const budget = Math.min(INJAHOW_BUDGET_MS, deadlineAt - Date.now() - MIN_PROBE_RESERVE_MS);
+  if (budget < MIN_LEG_BUDGET_MS) return { draft: null, elapsedMs: 0, reason: '预算不足' };
+  // 线路自带取消控制器：外部取消（竞速落败）与线路超时都能中止在途请求
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (signal.aborted) controller.abort();
+  else signal.addEventListener('abort', onExternalAbort, { once: true });
+  try {
+    const resolve = options.injahowResolve
+      ?? ((input: { id: string; timeoutMs: number; fetcher: typeof fetch; signal: AbortSignal }) => resolveInjahowUrl(input));
+    const result = await resolve({ id: options.id, timeoutMs: budget, fetcher, signal: controller.signal });
+    if (!result?.url) return { draft: null, elapsedMs: Date.now() - startedAt, reason: '无可用链接' };
+    // 字节验活：Range 206 + 音频魔数，假链不算成功
+    const probeBudget = Math.min(PROBE_TIMEOUT_MS, deadlineAt - Date.now());
+    if (probeBudget <= 0 || !await probeAudio(result.url, { fetcher, referer: refererFor(result.url), timeoutMs: probeBudget })) {
+      return { draft: null, elapsedMs: Date.now() - startedAt, reason: '字节验活失败' };
+    }
+    const elapsedMs = Date.now() - startedAt;
+    return {
+      elapsedMs,
+      reason: '',
+      draft: {
+        url: result.url,
+        upstream: 'injahow',
+        note: 'injahow 命中（取链 ' + elapsedMs + 'ms）',
+        noteEn: 'injahow hit, chain ' + elapsedMs + 'ms',
+      },
+    };
+  } catch {
+    return { draft: null, elapsedMs: Date.now() - startedAt, reason: '取链异常' };
+  } finally {
+    signal.removeEventListener('abort', onExternalAbort);
+  }
+}
+
 /**
  * 单条落雪线路：取链 + 字节验活。
  * 验活不通过视为这条线路无链（调用方会转用另一条线路或降级兜底）。
@@ -153,7 +222,7 @@ async function runLxLeg(
 ): Promise<LegOutcome> {
   const platform = lxPlatform(options.kind);
   if (!platform) return { quality, draft: null, elapsedMs: 0, reason: '平台 ' + options.kind + ' 暂不支持落雪取链' };
-  const budget = Math.min(LX_LEG_BUDGET_MS, deadlineAt - Date.now());
+  const budget = legBudget(deadlineAt);
   if (budget < MIN_LEG_BUDGET_MS) return { quality, draft: null, elapsedMs: 0, reason: '预算不足' };
   const startedAt = Date.now();
   // 线路自带取消控制器：外部取消（竞速落败）与线路超时都能中止在途的上游请求
@@ -214,11 +283,13 @@ async function runLxLeg(
  * - 请求音质先到：直接采用。
  * - 备选音质先到：在优先窗（PREFER_QUALITY_WINDOW_MS）内等请求音质，超窗则先用备选音质。
  * - 两条都无链：返回 null，由调用方走网易/酷我兜底。
+ * externalSignal 触发时两条线路一起中止（另一条来源已经赢了）。
  */
 async function raceQualities(
   options: OnlineChainOptions,
   deadlineAt: number,
   fetcher: typeof fetch,
+  externalSignal?: AbortSignal,
 ): Promise<{ draft: ChainDraft | null; notes: string[] }> {
   const preferred = lxQuality(options.br) as LegQuality;
   const other: LegQuality = preferred === '320k' ? '128k' : '320k';
@@ -231,6 +302,11 @@ async function raceQualities(
       .catch(() => ({ quality, draft: null, elapsedMs: 0, reason: '取链异常' } as LegOutcome));
     return { quality, promise };
   });
+
+  // 外部取消（另一条来源已赢）：两条线路一起停
+  const onExternalAbort = () => { for (const controller of controllers.values()) controller.abort(); };
+  if (externalSignal?.aborted) onExternalAbort();
+  else externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
   const pending = new Map<LegQuality, Promise<LegOutcome>>(legs.map(leg => [leg.quality, leg.promise]));
   const outcomes: LegOutcome[] = [];
@@ -255,12 +331,14 @@ async function raceQualities(
         notes.push('落雪 ' + leg.quality + ' 超时');
       }
     }
+    externalSignal?.removeEventListener('abort', onExternalAbort);
     return { draft: null, notes };
   }
 
   if (winner.quality === preferred) {
     // 请求音质先到：取消另一条线路，避免继续打上游
     controllers.get(other)?.abort();
+    externalSignal?.removeEventListener('abort', onExternalAbort);
     return { draft: winner.draft, notes };
   }
 
@@ -271,12 +349,79 @@ async function raceQualities(
     const preferredOutcome = await within(preferPromise, remain);
     if (preferredOutcome?.draft) {
       controllers.get(other)?.abort();
+      externalSignal?.removeEventListener('abort', onExternalAbort);
       return { draft: preferredOutcome.draft, notes };
     }
     notes.push('落雪 ' + preferred + (preferredOutcome ? ' ' + preferredOutcome.reason : ' 未在优先窗内返回'));
   }
   controllers.get(preferred)?.abort();
+  externalSignal?.removeEventListener('abort', onExternalAbort);
   return { draft: winner.draft, notes };
+}
+
+/**
+ * 双源竞速：injahow 先发，落雪（pdone）错峰起步，两条来源并行竞速。
+ * - injahow 在优先窗内出真链：直接用，落雪线路还没起或起了一半也一并停掉。
+ * - injahow 优先窗内没出真链：起落雪双音质线路，谁先出真链用谁。
+ * - injahow 提前失败（无可用链接 / 异常）：立刻起落雪，不让 injahow 拖住 pdone。
+ * - 假链（字节验活不通过）不算成功，继续等另一条来源。
+ */
+async function raceInjahowAndLx(
+  options: OnlineChainOptions,
+  deadlineAt: number,
+  fetcher: typeof fetch,
+): Promise<{ draft: ChainDraft | null; notes: string[] }> {
+  const injahowController = new AbortController();
+  const lxController = new AbortController();
+
+  const injahowPromise = runInjahowLeg(options, deadlineAt, fetcher, injahowController.signal)
+    .catch(() => ({ draft: null, elapsedMs: 0, reason: '取链异常' } as SourceOutcome));
+
+  // 落雪错峰起步：等 injahow 优先窗；injahow 提前失败则立刻起
+  const lxPromise = (async () => {
+    const gate = await new Promise<'window' | 'failed'>((resolve) => {
+      const timer = setTimeout(() => resolve('window'), INJAHOW_HEDGE_DELAY_MS);
+      void injahowPromise.then(outcome => {
+        if (outcome.draft) return;
+        clearTimeout(timer);
+        resolve('failed');
+      });
+    });
+    if (lxController.signal.aborted) return { draft: null, notes: [] as string[] };
+    const race = await raceQualities(options, deadlineAt, fetcher, lxController.signal);
+    return { draft: race.draft, notes: gate === 'failed' ? ['injahow 提前失败，落雪提前起步', ...race.notes] : race.notes };
+  })();
+
+  // 谁先拿到"验活通过"的链就用谁；一条来源失败不算结束，要等另一条
+  const injahowState: { outcome: SourceOutcome | null } = { outcome: null };
+  const injahowOutcome = (): SourceOutcome | null => injahowState.outcome;
+  const winner = await new Promise<{ from: 'injahow' | 'lx'; draft: ChainDraft; notes: string[] } | null>((resolve) => {
+    let pending = 2;
+    const settle = (from: 'injahow' | 'lx', draft: ChainDraft | null, notes: string[]) => {
+      pending -= 1;
+      if (draft) {
+        resolve({ from, draft, notes });
+        // 落败那条来源就此中止，避免继续打上游
+        if (from === 'injahow') lxController.abort(); else injahowController.abort();
+        return;
+      }
+      if (pending === 0) resolve(null);
+    };
+    void injahowPromise.then(outcome => {
+      injahowState.outcome = outcome;
+      settle('injahow', outcome.draft, outcome.draft ? [] : ['injahow ' + outcome.reason]);
+    });
+    void lxPromise.then(result => settle('lx', result.draft, result.notes));
+  });
+
+  if (!winner) return { draft: null, notes: ['injahow 与落雪都没有可用直链'] };
+  if (winner.from === 'injahow') {
+    return { draft: winner.draft, notes: ['落雪线路中止（injahow 先到链）', ...winner.notes] };
+  }
+  // 落雪赢：把 injahow 的结局写进过程说明（中止或失败）
+  const outcome = injahowOutcome();
+  const injahowNote = outcome?.draft ? 'injahow 线路中止（落雪先到链）' : 'injahow ' + (outcome?.reason ?? '无结论');
+  return { draft: winner.draft, notes: [injahowNote, ...winner.notes] };
 }
 
 /** 兜底链路：网易 outer（外链分享地址）/ 酷我直链，只在还剩预算时尝试 */
@@ -338,7 +483,7 @@ function finalize(draft: ChainDraft, notes: string[], startedAt: number): Online
 }
 
 /**
- * 取链主流程：落雪双音质竞速 → 网易/酷我兜底，全程受总预算约束。
+ * 取链主流程：双源竞速（网易）→ 落雪双音质（酷我 / QQ）→ 网易/酷我兜底，全程受总预算约束。
  * 返回 null 表示这首歌暂时没有可用直链。
  */
 export async function resolveOnlineChain(options: OnlineChainOptions): Promise<OnlineChain | null> {
@@ -347,7 +492,12 @@ export async function resolveOnlineChain(options: OnlineChainOptions): Promise<O
   const fetcher = boundFetch(options.fetcher ?? fetch);
   const notes: string[] = [];
 
-  if (options.useLx) {
+  if (injahowApplicable(options)) {
+    // 网易平台：injahow 与落雪双源竞速
+    const race = await raceInjahowAndLx(options, deadlineAt, fetcher);
+    notes.push(...race.notes);
+    if (race.draft) return finalize(race.draft, notes, startedAt);
+  } else if (options.useLx) {
     if (lxPlatform(options.kind)) {
       const race = await raceQualities(options, deadlineAt, fetcher);
       notes.push(...race.notes);

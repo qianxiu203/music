@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   CHAIN_BUDGET_MS,
+  INJAHOW_HEDGE_DELAY_MS,
   PREFER_QUALITY_WINDOW_MS,
   chainKey,
   getOnlineChain,
@@ -31,7 +32,12 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>(resolve =>
   signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
 });
 
-/** 假上游：音频 CDN 返回音频字节（支持 Range），其余一律拒绝 */
+/**
+ * 假上游：
+ *   - 音频 CDN 返回音频字节（支持 Range）
+ *   - html.test 返回 200 的 HTML 页面（模拟"能访问但不是音频"的假链）
+ *   - 其余一律拒绝
+ */
 const fakeFetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = String(input);
   const range = new Headers(init?.headers).get('range');
@@ -41,6 +47,9 @@ const fakeFetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
       status: range ? 206 : 200,
       headers: { 'content-type': 'audio/mpeg', ...(range ? { 'content-range': 'bytes 0-11/' + audioBytes.length } : {}) },
     });
+  }
+  if (url.startsWith('https://html.test/')) {
+    return new Response('<html><body>该链接不是音频</body></html>', { status: 200, headers: { 'content-type': 'text/html' } });
   }
   return new Response('blocked', { status: 403 });
 }) as unknown as typeof fetch;
@@ -59,16 +68,47 @@ const cdnOnlyFetcher = (async (input: RequestInfo | URL, init?: RequestInit) => 
   return new Response('blocked', { status: 403 });
 }) as unknown as typeof fetch;
 
-/** 构造一个落雪取链替身：按音质返回不同结果 */
+/** 构造一个落雪取链替身：按音质返回不同结果，并记录调用顺序与调用时刻 */
 function lxStub(handlers: Record<string, (options: LxResolveOptions) => Promise<LxResolveResult | null>>) {
   const calls: string[] = [];
+  const platforms: string[] = [];
+  const times: number[] = [];
+  const startedAt = Date.now();
   const resolve = async (options: LxResolveOptions) => {
     calls.push(options.quality);
+    platforms.push(options.platform);
+    times.push(Date.now() - startedAt);
     const handler = handlers[options.quality];
     return handler ? handler(options) : null;
   };
+  return { calls, platforms, times, resolve };
+}
+
+/** injahow 取链替身的入参 */
+type InjahowInput = { id: string; timeoutMs: number; fetcher: typeof fetch; signal: AbortSignal };
+
+/** 构造一个 injahow 取链替身：记录调用次数与调用时刻 */
+function injahowStub(handler: (options: InjahowInput) => Promise<{ url: string; elapsedMs: number } | null>) {
+  const calls: number[] = [];
+  const startedAt = Date.now();
+  const resolve = async (options: InjahowInput) => {
+    calls.push(Date.now() - startedAt);
+    return handler(options);
+  };
   return { calls, resolve };
 }
+
+/** injahow 命中：模拟一次网络往返后给出 CDN 直链 */
+const injahowHit = (url: string) => async (options: InjahowInput) => {
+  await sleep(30, options.signal);
+  return { url, elapsedMs: 30 };
+};
+
+/** injahow 一直没有真链：直到被中止才结束（模拟 meting 迟迟不给链接） */
+const injahowSilent = async (options: InjahowInput) => {
+  await sleep(10_000, options.signal);
+  return null;
+};
 
 const hit = (url: string) => (async (options: LxResolveOptions): Promise<LxResolveResult> => ({
   url,
@@ -78,7 +118,8 @@ const hit = (url: string) => (async (options: LxResolveOptions): Promise<LxResol
   declaredSources: {},
 }));
 
-const baseOptions: OnlineChainOptions = { kind: 'netease', id: 'unit-1', br: '320', useLx: true, fetcher: fakeFetcher };
+/** 基础选项：默认只走落雪（injahow 由双源用例单独打开） */
+const baseOptions: OnlineChainOptions = { kind: 'netease', id: 'unit-1', br: '320', useLx: true, useInjahow: false, fetcher: fakeFetcher };
 
 beforeEach(() => {
   resetOnlineChainCache();
@@ -229,5 +270,174 @@ describe('取链预算', () => {
     const elapsed = Date.now() - startedAt;
     expect(chain).toBeNull();
     expect(elapsed).toBeLessThan(CHAIN_BUDGET_MS + 500);
+  });
+});
+
+describe('injahow 与落雪双源竞速', () => {
+  it('injahow 先出真链时直接采用，落雪线路不启动', async () => {
+    const lx = lxStub({ '320k': hit('https://cdn.test/lx-320.mp3'), '128k': hit('https://cdn.test/lx-128.mp3') });
+    const injahow = injahowStub(injahowHit('https://cdn.test/injahow.mp3'));
+    const chain = await resolveOnlineChain({
+      ...baseOptions, id: 'dual-injahow-first', useInjahow: true,
+      lxResolve: lx.resolve, injahowResolve: injahow.resolve,
+    });
+    expect(chain?.upstream).toBe('injahow');
+    expect(chain?.url).toBe('https://cdn.test/injahow.mp3');
+    expect(chain?.detail).toContain('injahow 命中');
+    expect(chain?.detailEn).toContain('injahow hit');
+    // injahow 先到链：落雪（pdone）线路根本没起来
+    expect(lx.calls.length).toBe(0);
+    expect(injahow.calls.length).toBe(1);
+  });
+
+  it('injahow 提前失败时落雪立刻起步，不等满错峰窗', async () => {
+    const lx = lxStub({ '320k': hit('https://cdn.test/lx-320.mp3'), '128k': hit('https://cdn.test/lx-128.mp3') });
+    const injahow = injahowStub(async () => null);
+    const startedAt = Date.now();
+    const chain = await resolveOnlineChain({
+      ...baseOptions, id: 'dual-injahow-early-fail', useInjahow: true,
+      lxResolve: lx.resolve, injahowResolve: injahow.resolve,
+    });
+    const elapsed = Date.now() - startedAt;
+    expect(chain?.upstream).toBe('lx');
+    expect(chain?.url).toBe('https://cdn.test/lx-320.mp3');
+    expect(chain?.detail).toContain('injahow 提前失败');
+    expect(elapsed).toBeLessThan(INJAHOW_HEDGE_DELAY_MS);
+  });
+
+  it('injahow 未出真链时，落雪在 500-800ms 错峰窗后起步', async () => {
+    const lx = lxStub({ '320k': hit('https://cdn.test/lx-320.mp3'), '128k': hit('https://cdn.test/lx-128.mp3') });
+    const injahow = injahowStub(injahowSilent);
+    const chain = await resolveOnlineChain({
+      ...baseOptions, id: 'dual-hedge-window', useInjahow: true,
+      lxResolve: lx.resolve, injahowResolve: injahow.resolve,
+    });
+    expect(chain?.upstream).toBe('lx');
+    // 错峰窗常量落在 500-800ms 区间
+    expect(INJAHOW_HEDGE_DELAY_MS).toBeGreaterThanOrEqual(500);
+    expect(INJAHOW_HEDGE_DELAY_MS).toBeLessThanOrEqual(800);
+    // injahow 先发，落雪在错峰窗之后才起步
+    expect(injahow.calls[0]).toBeLessThan(lx.times[0]);
+    expect(lx.times[0]).toBeGreaterThanOrEqual(500);
+    expect(lx.times[0]).toBeLessThan(1000);
+  });
+
+  it('injahow 的链字节验活失败时不算命中，落雪接棒', async () => {
+    const lx = lxStub({ '320k': hit('https://cdn.test/lx-320.mp3'), '128k': hit('https://cdn.test/lx-128.mp3') });
+    const injahow = injahowStub(injahowHit('https://html.test/fake.mp3'));
+    const chain = await resolveOnlineChain({
+      ...baseOptions, id: 'dual-fake-link', useInjahow: true,
+      lxResolve: lx.resolve, injahowResolve: injahow.resolve,
+    });
+    expect(chain?.upstream).toBe('lx');
+    expect(chain?.url).toBe('https://cdn.test/lx-320.mp3');
+    expect(chain?.detail).not.toContain('injahow 命中');
+  });
+
+  it('injahow 与落雪都没有可用直链时降级网易 outer 兜底', async () => {
+    const lx = lxStub({ '320k': async () => null, '128k': async () => null });
+    const injahow = injahowStub(async () => null);
+    const chain = await resolveOnlineChain({
+      ...baseOptions, id: 'dual-fallback', useInjahow: true,
+      lxResolve: lx.resolve, injahowResolve: injahow.resolve,
+    });
+    expect(chain?.upstream).toBe('outer');
+    expect(chain?.url).toContain('music.163.com/song/media/outer/url');
+    expect(chain?.detail).toContain('兜底');
+  });
+
+  it('injahow 关闭时网易只走落雪', async () => {
+    const lx = lxStub({ '320k': hit('https://cdn.test/lx-320.mp3'), '128k': hit('https://cdn.test/lx-128.mp3') });
+    const injahow = injahowStub(injahowHit('https://cdn.test/injahow.mp3'));
+    const chain = await resolveOnlineChain({
+      ...baseOptions, id: 'dual-injahow-off', useInjahow: false,
+      lxResolve: lx.resolve, injahowResolve: injahow.resolve,
+    });
+    expect(chain?.upstream).toBe('lx');
+    expect(injahow.calls.length).toBe(0);
+  });
+
+  it('默认开启 injahow（网易平台）', async () => {
+    const lx = lxStub({ '320k': hit('https://cdn.test/lx-320.mp3'), '128k': hit('https://cdn.test/lx-128.mp3') });
+    const injahow = injahowStub(injahowHit('https://cdn.test/injahow.mp3'));
+    const chain = await resolveOnlineChain({
+      ...baseOptions, id: 'dual-default-on', useInjahow: undefined,
+      lxResolve: lx.resolve, injahowResolve: injahow.resolve,
+    });
+    expect(chain?.upstream).toBe('injahow');
+    expect(injahow.calls.length).toBe(1);
+  });
+});
+
+describe('酷我与 QQ 只走落雪', () => {
+  it('酷我与 QQ 不调用 injahow，落雪按 kw / tx 平台取链', async () => {
+    const lx = lxStub({ '320k': hit('https://cdn.test/lx-320.mp3'), '128k': hit('https://cdn.test/lx-128.mp3') });
+    const injahow = injahowStub(injahowHit('https://cdn.test/injahow.mp3'));
+    const kw = await resolveOnlineChain({
+      ...baseOptions, kind: 'kuwo', id: 'kw-1', useInjahow: true,
+      lxResolve: lx.resolve, injahowResolve: injahow.resolve,
+    });
+    expect(kw?.upstream).toBe('lx');
+    const tx = await resolveOnlineChain({
+      ...baseOptions, kind: 'qq', id: 'tx-1', useInjahow: true,
+      lxResolve: lx.resolve, injahowResolve: injahow.resolve,
+    });
+    expect(tx?.upstream).toBe('lx');
+    expect(injahow.calls.length).toBe(0);
+    expect(lx.platforms).toEqual(['kw', 'kw', 'tx', 'tx']);
+  });
+});
+
+describe('取链归因区分来源', () => {
+  it('归因分别报告 injahow、落雪与兜底', async () => {
+    const injahow = injahowStub(injahowHit('https://cdn.test/injahow.mp3'));
+    const fromInjahow = await audioAttribution({
+      ...baseOptions, id: 'attr-injahow', useInjahow: true, injahowResolve: injahow.resolve, range: null,
+    });
+    expect(fromInjahow.upstream).toBe('injahow');
+    expect(fromInjahow.detail).toContain('injahow 命中');
+
+    const lx = lxStub({ '320k': hit('https://cdn.test/lx-320.mp3'), '128k': hit('https://cdn.test/lx-128.mp3') });
+    const fromLx = await audioAttribution({
+      ...baseOptions, id: 'attr-lx', useInjahow: false, lxResolve: lx.resolve, range: null,
+    });
+    expect(fromLx.upstream).toBe('lx');
+    expect(fromLx.detail).toContain('落雪');
+
+    const empty = lxStub({ '320k': async () => null, '128k': async () => null });
+    const fromFallback = await audioAttribution({
+      ...baseOptions, id: 'attr-outer', useInjahow: false, lxResolve: empty.resolve, range: null,
+    });
+    expect(fromFallback.upstream).toBe('outer');
+    expect(fromFallback.detail).toContain('兜底');
+  });
+
+  it('两条来源都无链时归因报告 none', async () => {
+    const lx = lxStub({ '320k': async () => null, '128k': async () => null });
+    const injahow = injahowStub(async () => null);
+    const attribution = await audioAttribution({
+      ...baseOptions, id: 'attr-none', useInjahow: true, fetcher: cdnOnlyFetcher,
+      lxResolve: lx.resolve, injahowResolve: injahow.resolve, range: null,
+    });
+    expect(attribution.upstream).toBe('none');
+    expect(attribution.detail).toContain('没有可用直链');
+  });
+
+  it('音频与归因接口并发时 injahow 只取一次链', async () => {
+    const injahow = injahowStub(injahowHit('https://cdn.test/injahow.mp3'));
+    const lx = lxStub({ '320k': hit('https://cdn.test/lx-320.mp3'), '128k': hit('https://cdn.test/lx-128.mp3') });
+    const options = {
+      ...baseOptions, id: 'dual-shared', useInjahow: true,
+      injahowResolve: injahow.resolve, lxResolve: lx.resolve,
+    };
+    const [stream, attribution] = await Promise.all([
+      streamOnlineAudio({ ...options, range: 'bytes=0-11' }),
+      audioAttribution({ ...options, range: null }),
+    ]);
+    expect(stream?.status).toBe(206);
+    expect(stream?.headers.get('X-Tingyu-Upstream')).toBe('injahow');
+    expect(attribution.upstream).toBe('injahow');
+    // 两个接口共用同一次取链：injahow 只请求了一次
+    expect(injahow.calls.length).toBe(1);
   });
 });

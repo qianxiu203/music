@@ -6,12 +6,15 @@ import { boundFetch, detectAudioKind, isAudio, openUpstream, PROBE_BYTES, refere
 export { isAudio, detectAudioKind };
 
 export type LibraryTrack = Track & { key: string; lyrics?: string };
-export type MediaEnv = { MUSIC?: R2Bucket; ALLOW_EXTERNAL_AUDIO?: string; LX_SOURCE?: string };
+export type MediaEnv = { MUSIC?: R2Bucket; ALLOW_EXTERNAL_AUDIO?: string; LX_SOURCE?: string; INJAHOW_SOURCE?: string };
 
 export const externalEnabled = (env: MediaEnv) => env.ALLOW_EXTERNAL_AUDIO !== 'false';
 
 /** 落雪音源开关：默认开启（外部音频允许时），LX_SOURCE=disabled 可整体关掉 */
 export const lxEnabled = (env: MediaEnv) => externalEnabled(env) && String(env.LX_SOURCE ?? 'pdone_allinone') !== 'disabled';
+
+/** injahow 音源开关：默认开启（外部音频允许时），INJAHOW_SOURCE=disabled 可整体关掉 */
+export const injahowEnabled = (env: MediaEnv) => externalEnabled(env) && String(env.INJAHOW_SOURCE ?? 'injahow_meting') !== 'disabled';
 
 export async function library(env: MediaEnv): Promise<LibraryTrack[]> {
   const object = await env.MUSIC?.get('catalog.json');

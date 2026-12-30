@@ -1,6 +1,6 @@
 import { clearCookie, currentUser, equal, hash, signIn, signOut, validPassword, validUsername } from './auth';
 import { qqId, qqPlaylist, search, searchAll } from './catalog';
-import { audioAttribution, externalEnabled, library, lxEnabled, resolveLyrics, resolvePlayback, streamAudio, streamOnlineAudio, type MediaEnv } from './media';
+import { audioAttribution, externalEnabled, injahowEnabled, library, lxEnabled, resolveLyrics, resolvePlayback, streamAudio, streamOnlineAudio, type MediaEnv } from './media';
 import { normalize, trackKey, type LyricsResult, type PlaybackResult, type Track, type User } from '../src/types';
 import { parseImportFile } from '../src/import';
 
@@ -120,7 +120,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     if (!id) return error('缺少歌曲编号', 400);
     const attribution = await audioAttribution({
       kind, id, br: audioQuality(url), title: url.searchParams.get('title') ?? '', artist: url.searchParams.get('artist') ?? '',
-      range: null, useLx: audioProvider(url, env) !== 'direct',
+      range: null, useLx: audioProvider(url, env) !== 'direct', useInjahow: injahowEnabled(env),
     });
     return json(attribution);
   }
@@ -134,7 +134,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
       if (!id) return error('缺少歌曲编号', 400);
       const streamed = await streamOnlineAudio({
         kind, id, br: audioQuality(url), title: url.searchParams.get('title') ?? '', artist: url.searchParams.get('artist') ?? '',
-        range, useLx: audioProvider(url, env) !== 'direct',
+        range, useLx: audioProvider(url, env) !== 'direct', useInjahow: injahowEnabled(env),
       });
       return streamed ?? error('在线来源暂时没有返回音频，请稍后重试', 502);
     }
